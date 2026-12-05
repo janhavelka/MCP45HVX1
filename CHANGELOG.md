@@ -82,6 +82,10 @@ the current behavior.
   which under `re.MULTILINE` consumes the trailing newline when `version:` is
   the last line of `idf_component.yml` — exactly where a `yaml.dump` rewrite
   places it. Changed to `[^\S\n]*$`.
+- Stop recompiling the Arduino framework on every PlatformIO build.
+  `generate_version.py` now also runs as a `post:` script and adds the build
+  time and commit to project sources only. Without the `post:` entry it warns
+  and keeps the old global defines.
 
 ### Added
 

@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 import check_cli_contract as cli
@@ -199,16 +199,39 @@ class VersionScriptTests(unittest.TestCase):
         self.assertTrue(manifest.read_bytes().endswith(b"\n"))
         self.assertTrue(manifest.read_text(encoding="utf-8").startswith("description: Keep me\nversion: \""))
 
-    def test_scons_loading_still_syncs_and_injects_build_metadata(self) -> None:
-        class Environment(dict):
-            def Append(self, **values: object) -> None:
-                self.update(values)
+    class Environment(dict):
+        def __init__(self, extra_scripts: list[str], **values: object) -> None:
+            super().__init__(**values)
+            self.extra_scripts = extra_scripts
 
-        env = Environment(PROJECT_DIR=str(self.root))
-        with redirect_stdout(io.StringIO()):
+        def Append(self, **values: object) -> None:
+            self.update(values)
+
+        def GetProjectOption(self, option: str, default: object = None) -> object:
+            return self.extra_scripts if option == "extra_scripts" else default
+
+    def test_scons_loading_still_syncs_and_injects_build_metadata(self) -> None:
+        env = self.Environment(["pre:scripts/generate_version.py"], PROJECT_DIR=str(self.root))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
             runpy.run_path(str(self.script), init_globals={"Import": lambda _: None, "env": env})
         self.assertIn("AUTO-GENERATED", self.header.read_text(encoding="utf-8"))
         self.assertEqual(len(env["CPPDEFINES"]), 5)
+        self.assertIn("no post: entry", errors.getvalue())
+
+    def test_scons_pre_and_post_phases_keep_build_metadata_out_of_global_env(self) -> None:
+        scripts = ["pre:scripts/generate_version.py", "post:scripts/generate_version.py"]
+        env = self.Environment(scripts, PROJECT_DIR=str(self.root))
+        with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as errors:
+            runpy.run_path(str(self.script), init_globals={"Import": lambda _: None, "env": env})
+        self.assertIn("AUTO-GENERATED", self.header.read_text(encoding="utf-8"))
+        self.assertNotIn("CPPDEFINES", env)
+        self.assertEqual(errors.getvalue(), "")
+
+        projenv = self.Environment(scripts, PROJECT_DIR=str(self.root))
+        runpy.run_path(str(self.script),
+                       init_globals={"Import": lambda _: None, "env": env, "projenv": projenv})
+        self.assertNotIn("CPPDEFINES", env)
+        self.assertEqual(len(projenv["CPPDEFINES"]), 5)
 
 
 if __name__ == "__main__":
