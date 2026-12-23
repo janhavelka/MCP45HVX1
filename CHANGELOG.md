@@ -1,12 +1,116 @@
 # Changelog
 
-## Unreleased
+All notable changes are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
+[Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [Unreleased]
 
 Latest published release: **v1.1.0**. The changes below are **Unreleased**.
 The next intended release is **2.0.0** because it removes public API fields.
 No release or hardware qualification is implied. Migration steps are listed
 below; the maintained [API contract](docs/MCP45HVX1_API_CONTRACT.md) describes
 the current behavior.
+
+**Migration from 1.1.0 to Unreleased**
+
+- Arduino `mid` now writes `0x7F` instead of `0x80` in 8-bit mode, and
+  `0x3F` instead of `0x40` in 7-bit mode. Update output-code assertions in HIL
+  scripts. ESP-IDF already used these POR midpoint codes. `frac 0.5` retains
+  fractional rounding (`0x80` / `0x40`) in both CLIs. This is an output change,
+  recorded under Fixed above and called out here for migrating operators.
+- Remove uses of `Config::allowAlternateAddressRange`,
+  `DeviceInfo::usingAlternateAddressRange`, `cmd::ALT_MIN_ADDRESS`, and
+  `cmd::ALT_MAX_ADDRESS`, plus `addr_alt` automation. Use the hardware-strapped
+  `0x3C..0x3F` address and rebuild dependent code because structure layouts changed.
+- Handle `Err::OFFLINE` with explicit recovery; `BUSY` denotes an active job.
+  Expect `INVALID_PARAM` when polling without a started job.
+- Expect generic I2C errors where the framework cannot prove the failed
+  transaction phase; see the [transport contract](docs/MCP45HVX1_API_CONTRACT.md).
+
+### Added
+
+- Regression assertions cover `Err::OFFLINE == 15`, polling completed zero-step
+  jobs, both ESP-IDF preset resolutions, and 15 comment/literal adversarial
+  inputs plus LF/CRLF line-comment continuations.
+- `Err::OFFLINE` (appended as value 15) distinguishes a recovery-required latch
+  from `BUSY`, which now denotes an active job.
+- Ten native regression groups expand the core suite to 88 cases, plus host
+  tests of actual CLI restore/input code and tooling mutation tests.
+- A strict public-API Doxygen gate, documented generated macros and snapshot
+  fields, and checksum-pinned Doxygen 1.15.0 CI. The full manual scans `src`
+  and new docs automatically.
+- `static_assert` in the Arduino example transport that the Wire buffer can
+  carry a full `cmd::MAX_COMMAND_CHUNK` INC/DEC burst, and derivation of the
+  transport's buffer limit from the platform's own `I2C_BUFFER_LENGTH`.
+- Native tests for the wiper-before-TCON restore order, zero-step job
+  snapshots, General Call gating while OFFLINE, all five `TerminalMode` presets
+  and all three terminals, a full-chunk transport write, and unacknowledged
+  reads; these were the initial 78-test baseline for the follow-up review.
+- `Err` status-code table in the API contract; `Err::IN_PROGRESS` was
+  previously documented nowhere.
+
+### Changed
+
+- Unified author, copyright and contact metadata: THYMOS Solution s.r.o.,
+  Jan Havelka, info@thymos.cz.
+- Failure accounting has one owner; local callback errors leave device health
+  unchanged. The documented 64-byte command bound remains sufficient for both
+  supplied transports.
+- `docs/DEVICE_REFERENCE.md` rewritten against DS20005304B with section and
+  table citations, replacing statements attributed to a deleted intermediate
+  text extraction. It now records that `0x5C-0x5F` belongs to the
+  standard-voltage MCP45XX/46XX family (Table 6-2 Note 1) and is not an
+  alternate range for this part, that DS80000649B Issue 1 makes shared-bus use
+  hazardous for *all* traffic rather than only General Call, and the Table 5-3
+  minimum safe wiper codes at 36 V.
+- `ASSUMPTIONS.md` merged into `docs/DEVICE_REFERENCE.md` and removed; the same
+  facts had three homes.
+- README reduced from about 30 KB to about 12 KB by removing content duplicated
+  in the API contract and device reference, and by moving the HIL runner
+  procedure into `docs/MCP45HVX1_HARDWARE_VALIDATION.md`.
+- `docs/MCP45HVX1_RELEASE_CHECKLIST.md` generalized from a frozen v1.1.0
+  runbook to a version-neutral one, and corrected to describe what
+  `tools/validate.py` actually runs.
+- `AGENTS.md` trimmed to repository-specific rules, dropping session-workflow
+  narration and references to prompt files that no longer exist. It, along with
+  `CODEOWNERS`, `Doxyfile`, `platformio.ini`, `scripts/`, and `.vscode/`, is now
+  excluded from the ESP-IDF component export.
+- The HIL runner no longer emits "parent validation notes" / "final response"
+  into generated operator reports, and `scripts/pio.cmd` no longer prints
+  agent-directed instructions to a human.
+- `README.md`, `docs/MCP45HVX1_API_CONTRACT.md`, and
+  `docs/MCP45HVX1_HARDWARE_VALIDATION.md` now agree with
+  `docs/DEVICE_REFERENCE.md` that `0x5C-0x5F` is not an MCP45HVX1 address
+  range. The hardware-validation address matrix no longer carries an
+  "Alternate candidate" column inviting evidence against it.
+- `docs/DEVICE_REFERENCE.md` corrects its own addressing arithmetic:
+  `0x5C-0x5F` are 8-bit *control bytes* of the standard-voltage family, whose
+  7-bit addresses are `0x2E-0x2F`. It also restores the second sentence of
+  DS20005304B Table 6-2 Note 1, which states that the disjoint fixed bits exist
+  so both families can share one bus.
+
+### Removed
+
+- Completed audit and resolution reports, their documentation index entries,
+  and obsolete package exclusions. Migration guidance and open validation
+  requirements remain in the maintained changelog and ESP-IDF guide.
+- The unsupported alternate-address API: `allowAlternateAddressRange`,
+  `usingAlternateAddressRange`, `ALT_MIN_ADDRESS`, `ALT_MAX_ADDRESS`, and the
+  `addr_alt` CLI command. Only `0x3C..0x3F` is accepted; rebuild dependent code
+  and remove uses of the deleted fields and command.
+- The three committed HIL session reports under `docs/reports/`. They recorded
+  one developer's COM8/COM9 ESP32-S2 bench sessions and referenced a
+  `raw_serial.txt` bundle that was never committed; the durable results are now
+  a summary table in `docs/MCP45HVX1_HARDWARE_VALIDATION.md`.
+- Unused `cmd::MIN_REGISTER` and `cmd::MAX_REGISTER`. `MAX_REGISTER` was also
+  wrong: the command byte's address field is four bits, so the addressable
+  range is `0x00-0x0F`, not `0x00-0xFF`.
+- Dead code in `resetI2cState()` and the redundant validation in
+  `setTerminalMode()`; the terminal read-modify-write logic that was duplicated
+  between the synchronous and poll-job paths is now one helper.
+- The empty, untracked `tmp/` scratch directory and the stale `docs/doxygen/`
+  exclude in `Doxyfile`.
 
 ### Fixed
 
@@ -87,107 +191,7 @@ the current behavior.
   time and commit to project sources only. Without the `post:` entry it warns
   and keeps the old global defines.
 
-### Added
-
-- Regression assertions cover `Err::OFFLINE == 15`, polling completed zero-step
-  jobs, both ESP-IDF preset resolutions, and 15 comment/literal adversarial
-  inputs plus LF/CRLF line-comment continuations.
-- `Err::OFFLINE` (appended as value 15) distinguishes a recovery-required latch
-  from `BUSY`, which now denotes an active job.
-- Ten native regression groups expand the core suite to 88 cases, plus host
-  tests of actual CLI restore/input code and tooling mutation tests.
-- A strict public-API Doxygen gate, documented generated macros and snapshot
-  fields, and checksum-pinned Doxygen 1.15.0 CI. The full manual scans `src`
-  and new docs automatically.
-- `static_assert` in the Arduino example transport that the Wire buffer can
-  carry a full `cmd::MAX_COMMAND_CHUNK` INC/DEC burst, and derivation of the
-  transport's buffer limit from the platform's own `I2C_BUFFER_LENGTH`.
-- Native tests for the wiper-before-TCON restore order, zero-step job
-  snapshots, General Call gating while OFFLINE, all five `TerminalMode` presets
-  and all three terminals, a full-chunk transport write, and unacknowledged
-  reads; these were the initial 78-test baseline for the follow-up review.
-- `Err` status-code table in the API contract; `Err::IN_PROGRESS` was
-  previously documented nowhere.
-
-### Changed
-
-- Unified author, copyright and contact metadata: THYMOS Solution s.r.o.,
-  Jan Havelka, info@thymos.cz.
-- Failure accounting has one owner; local callback errors leave device health
-  unchanged. The documented 64-byte command bound remains sufficient for both
-  supplied transports.
-- `docs/DEVICE_REFERENCE.md` rewritten against DS20005304B with section and
-  table citations, replacing statements attributed to a deleted intermediate
-  text extraction. It now records that `0x5C-0x5F` belongs to the
-  standard-voltage MCP45XX/46XX family (Table 6-2 Note 1) and is not an
-  alternate range for this part, that DS80000649B Issue 1 makes shared-bus use
-  hazardous for *all* traffic rather than only General Call, and the Table 5-3
-  minimum safe wiper codes at 36 V.
-- `ASSUMPTIONS.md` merged into `docs/DEVICE_REFERENCE.md` and removed; the same
-  facts had three homes.
-- README reduced from about 30 KB to about 12 KB by removing content duplicated
-  in the API contract and device reference, and by moving the HIL runner
-  procedure into `docs/MCP45HVX1_HARDWARE_VALIDATION.md`.
-- `docs/MCP45HVX1_RELEASE_CHECKLIST.md` generalized from a frozen v1.1.0
-  runbook to a version-neutral one, and corrected to describe what
-  `tools/validate.py` actually runs.
-- `AGENTS.md` trimmed to repository-specific rules, dropping session-workflow
-  narration and references to prompt files that no longer exist. It, along with
-  `CODEOWNERS`, `Doxyfile`, `platformio.ini`, `scripts/`, and `.vscode/`, is now
-  excluded from the ESP-IDF component export.
-- The HIL runner no longer emits "parent validation notes" / "final response"
-  into generated operator reports, and `scripts/pio.cmd` no longer prints
-  agent-directed instructions to a human.
-- `README.md`, `docs/MCP45HVX1_API_CONTRACT.md`, and
-  `docs/MCP45HVX1_HARDWARE_VALIDATION.md` now agree with
-  `docs/DEVICE_REFERENCE.md` that `0x5C-0x5F` is not an MCP45HVX1 address
-  range. The hardware-validation address matrix no longer carries an
-  "Alternate candidate" column inviting evidence against it.
-- `docs/DEVICE_REFERENCE.md` corrects its own addressing arithmetic:
-  `0x5C-0x5F` are 8-bit *control bytes* of the standard-voltage family, whose
-  7-bit addresses are `0x2E-0x2F`. It also restores the second sentence of
-  DS20005304B Table 6-2 Note 1, which states that the disjoint fixed bits exist
-  so both families can share one bus.
-
-### Migration from 1.1.0 to Unreleased
-
-- Arduino `mid` now writes `0x7F` instead of `0x80` in 8-bit mode, and
-  `0x3F` instead of `0x40` in 7-bit mode. Update output-code assertions in HIL
-  scripts. ESP-IDF already used these POR midpoint codes. `frac 0.5` retains
-  fractional rounding (`0x80` / `0x40`) in both CLIs. This is an output change,
-  recorded under Fixed above and called out here for migrating operators.
-- Remove uses of `Config::allowAlternateAddressRange`,
-  `DeviceInfo::usingAlternateAddressRange`, `cmd::ALT_MIN_ADDRESS`, and
-  `cmd::ALT_MAX_ADDRESS`, plus `addr_alt` automation. Use the hardware-strapped
-  `0x3C..0x3F` address and rebuild dependent code because structure layouts changed.
-- Handle `Err::OFFLINE` with explicit recovery; `BUSY` denotes an active job.
-  Expect `INVALID_PARAM` when polling without a started job.
-- Expect generic I2C errors where the framework cannot prove the failed
-  transaction phase; see the [transport contract](docs/MCP45HVX1_API_CONTRACT.md).
-
-### Removed
-
-- Completed audit and resolution reports, their documentation index entries,
-  and obsolete package exclusions. Migration guidance and open validation
-  requirements remain in the maintained changelog and ESP-IDF guide.
-- The unsupported alternate-address API: `allowAlternateAddressRange`,
-  `usingAlternateAddressRange`, `ALT_MIN_ADDRESS`, `ALT_MAX_ADDRESS`, and the
-  `addr_alt` CLI command. Only `0x3C..0x3F` is accepted; rebuild dependent code
-  and remove uses of the deleted fields and command.
-- The three committed HIL session reports under `docs/reports/`. They recorded
-  one developer's COM8/COM9 ESP32-S2 bench sessions and referenced a
-  `raw_serial.txt` bundle that was never committed; the durable results are now
-  a summary table in `docs/MCP45HVX1_HARDWARE_VALIDATION.md`.
-- Unused `cmd::MIN_REGISTER` and `cmd::MAX_REGISTER`. `MAX_REGISTER` was also
-  wrong: the command byte's address field is four bits, so the addressable
-  range is `0x00-0x0F`, not `0x00-0xFF`.
-- Dead code in `resetI2cState()` and the redundant validation in
-  `setTerminalMode()`; the terminal read-modify-write logic that was duplicated
-  between the synchronous and poll-job paths is now one helper.
-- The empty, untracked `tmp/` scratch directory and the stale `docs/doxygen/`
-  exclude in `Doxyfile`.
-
-## 1.1.0 - 2026-08-05
+## [1.1.0] - 2026-08-05
 
 ### Added
 
@@ -237,7 +241,7 @@ the current behavior.
   and roughly 21 MB of repetitive command-by-command Markdown rows while
   preserving compact HIL provenance and result summaries.
 
-### Validation
+**Validation**
 
 - Passed all 74 native tests, the aggregate repository validator, package
   creation, and clean ESP32-S2/ESP32-S3 Arduino builds on pioarduino
@@ -246,14 +250,14 @@ the current behavior.
 - The targeted COM9 run completed `PASS_SAFE_ONLY`; output-changing and
   physical hardware gates remained disabled.
 
-### Known Limits
+**Known Limits**
 
 - This remains a pre-production software package. It does not claim analog
   accuracy, high-voltage safety, production readiness, or General Call safety.
 - Output-changing, SHDN/WLAT, address-matrix, rail-cycle, physical fault,
   analog, and high-voltage evidence gates remain open.
 
-## 1.0.0 - 2026-06-30
+## [1.0.0] - 2026-06-30
 
 ### Added
 
@@ -304,7 +308,7 @@ the current behavior.
   checks, Arduino/ESP-IDF CLI contract guards, stale-placeholder guards, and
   ESP-IDF native-boundary checks.
 
-### Validation
+**Validation**
 
 - Added bundled safe-only ESP32-S2 HIL evidence: one 1-hour panic-repro run and
   one 8-hour safe-only soak.
@@ -315,7 +319,7 @@ the current behavior.
   PlatformIO ESP32-S2/ESP32-S3 builds, native tests, package validation, and
   pure ESP-IDF `esp32s2`/`esp32s3` builds.
 
-### Known Limits
+**Known Limits**
 
 - This is a pre-production software package. It does not claim production
   readiness, hardware validation, high-voltage safety, analog accuracy, General
