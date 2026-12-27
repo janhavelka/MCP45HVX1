@@ -22,6 +22,11 @@ uint8_t boundedSub(uint8_t value, uint8_t delta) {
   return delta > value ? 0 : static_cast<uint8_t>(value - delta);
 }
 
+bool isLocalRejection(Err code) {
+  return code == Err::INVALID_CONFIG || code == Err::INVALID_PARAM ||
+         code == Err::NOT_INITIALIZED || code == Err::UNSUPPORTED;
+}
+
 Status validateRegisterReadback(uint8_t reg, uint8_t value, Resolution resolution) {
   if (reg == cmd::REG_WIPER0 && value > MCP45HVX1::maxWiperCode(resolution)) {
     return Status::Error(Err::REGISTER_MISMATCH,
@@ -39,38 +44,13 @@ Status validateRegisterReadback(uint8_t reg, uint8_t value, Resolution resolutio
 // Lifecycle
 // ===========================================================================
 
-Status MCP45HVX1::begin(const Config& config) {
-  _config = Config{};
-  _initialized = false;
-  _driverState = DriverState::UNINIT;
-
-  _lastOkMs = 0;
-  _lastErrorMs = 0;
-  _lastError = Status::Ok();
-  _consecutiveFailures = 0;
-  _totalFailures = 0;
-  _totalSuccess = 0;
-  _clearCachedRegisters();
-  _clearHardwareStateUncertainty();
-  _addressPointerKnown = false;
-  _addressPointer = cmd::REG_WIPER0;
-  _resetJob();
+Status MCP45HVX1::begin(const Config& input) {
+  // getConfig() can supply a reference to the storage that end() resets.
+  const Config config = input;
+  end();
 
   auto resetAfterFailedBegin = [this](Status failure) -> Status {
-    _config = Config{};
-    _initialized = false;
-    _driverState = DriverState::UNINIT;
-    _lastOkMs = 0;
-    _lastErrorMs = 0;
-    _lastError = Status::Ok();
-    _consecutiveFailures = 0;
-    _totalFailures = 0;
-    _totalSuccess = 0;
-    _clearCachedRegisters();
-    _clearHardwareStateUncertainty();
-    _addressPointerKnown = false;
-    _addressPointer = cmd::REG_WIPER0;
-    _resetJob();
+    end();
     return failure;
   };
 
@@ -1051,7 +1031,16 @@ Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
   uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
   Status st = _i2cWriteReadRaw(_config.i2cAddress, &command, 1, rx, sizeof(rx));
   if (!st.ok()) {
+    // A combined transfer can fail after the device accepted the command.
+    if (!isLocalRejection(st.code)) {
+      _addressPointerKnown = false;
+    }
     return st;
+  }
+
+  // A malformed frame can preserve a known selection only for the same register.
+  if (_addressPointer != reg) {
+    _addressPointerKnown = false;
   }
   if (_config.requireReadMsbZero && rx[cmd::READ_MSB_INDEX] != 0x00) {
     return Status::Error(Err::REGISTER_MISMATCH, "Read MSB byte is not zero",
@@ -1069,33 +1058,7 @@ Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
 }
 
 Status MCP45HVX1::_readRegisterTracked(uint8_t reg, uint8_t& value) {
-  if (!_isValidRegister(reg)) {
-    return Status::Error(Err::INVALID_PARAM, "Register address is reserved");
-  }
-
-  const uint8_t command = cmd::makeCommand(reg, cmd::Command::ReadData);
-  uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
-  Status st = _i2cWriteReadRaw(_config.i2cAddress, &command, 1, rx, sizeof(rx));
-  if (!st.ok()) {
-    return _updateHealth(st);
-  }
-  if (_config.requireReadMsbZero && rx[cmd::READ_MSB_INDEX] != 0x00) {
-    return _recordFailure(Status::Error(Err::REGISTER_MISMATCH, "Read MSB byte is not zero",
-                                        rx[cmd::READ_MSB_INDEX]));
-  }
-  const uint8_t readback = rx[cmd::READ_LSB_INDEX];
-  Status readbackStatus = validateRegisterReadback(reg, readback, _config.resolution);
-  if (!readbackStatus.ok()) {
-    return _recordFailure(readbackStatus);
-  }
-  st = _updateHealth(st);
-  if (!st.ok()) {
-    return st;
-  }
-  value = readback;
-  _addressPointerKnown = true;
-  _addressPointer = reg;
-  return Status::Ok();
+  return _updateHealth(_readRegisterRaw(reg, value));
 }
 
 Status MCP45HVX1::_readLastAddressTracked(uint8_t& value) {
@@ -1445,8 +1408,7 @@ Status MCP45HVX1::_recordFailure(const Status& st) {
   if (!_initialized || st.ok() || st.inProgress()) {
     return st;
   }
-  if (st.code == Err::INVALID_CONFIG || st.code == Err::INVALID_PARAM ||
-      st.code == Err::NOT_INITIALIZED || st.code == Err::UNSUPPORTED) {
+  if (isLocalRejection(st.code)) {
     return st;
   }
 

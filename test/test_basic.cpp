@@ -65,6 +65,7 @@ struct FakeBus {
   uint8_t writeErrorAfterMutationSkip = 0;
   uint8_t failAfterAppliedCommands = 0;
   uint32_t failReadCall = 0;
+  uint32_t failReadAfterCommandCall = 0;
   Status readError = Status::Error(Err::I2C_ERROR, "forced read error", -1);
   Status writeError = Status::Error(Err::I2C_ERROR, "forced write error", -2);
   Status resetStatus = Status::Ok();
@@ -268,6 +269,11 @@ Status fakeWriteRead(uint8_t addr, const uint8_t* txData, size_t txLen, uint8_t*
         return st;
       }
     }
+    // The device accepted the address even though the host never got the data.
+    if (bus->failReadAfterCommandCall != 0 && bus->readCalls == bus->failReadAfterCommandCall) {
+      bus->failReadAfterCommandCall = 0;
+      return bus->readError;
+    }
   }
 
   if (!isValidFakeReg(bus->lastReg)) {
@@ -464,6 +470,53 @@ void test_begin_reads_and_caches_registers() {
   const SettingsSnapshot byValue = dev.getSettings();
   TEST_ASSERT_EQUAL_HEX8(s.cachedWiper, byValue.cachedWiper);
   TEST_ASSERT_EQUAL_HEX8(s.cachedTcon, byValue.cachedTcon);
+}
+
+void test_begin_accepts_its_own_config_reference() {
+  FakeBus bus;
+  bus.resolution = Resolution::Bits7;
+  bus.wiper = 0x42;
+  Config cfg = makeConfig(bus);
+  cfg.i2cAddress = 0x3F;
+  cfg.i2cTimeoutMs = 37;
+  Driver dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+
+  auto checkReinit = [&](uint32_t firstRead) {
+    TEST_ASSERT_TRUE(dev.isInitialized());
+    TEST_ASSERT_EQUAL_UINT8(DriverState::READY, dev.state());
+    const Config& active = dev.getConfig();
+    TEST_ASSERT_EQUAL_HEX8(cfg.i2cAddress, active.i2cAddress);
+    TEST_ASSERT_EQUAL_UINT8(cfg.resolution, active.resolution);
+    TEST_ASSERT_EQUAL_UINT32(cfg.i2cTimeoutMs, active.i2cTimeoutMs);
+    TEST_ASSERT_TRUE(active.i2cWrite == cfg.i2cWrite && active.i2cWriteRead == cfg.i2cWriteRead);
+    TEST_ASSERT_TRUE(active.busReset == cfg.busReset && active.nowMs == cfg.nowMs);
+    TEST_ASSERT_EQUAL_PTR(&bus, active.i2cUser);
+    TEST_ASSERT_EQUAL_PTR(&bus, active.controlUser);
+    TEST_ASSERT_EQUAL_PTR(&bus, active.timeUser);
+    TEST_ASSERT_EQUAL_UINT32(firstRead + 2, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
+    TEST_ASSERT_EQUAL_HEX8(0x3F, bus.readAddrLog[firstRead]);
+    TEST_ASSERT_EQUAL_HEX8(0x3F, bus.readAddrLog[firstRead + 1]);
+    TEST_ASSERT_EQUAL_HEX8(0x0C, bus.readTxByte0Log[firstRead]);
+    TEST_ASSERT_EQUAL_HEX8(0x4C, bus.readTxByte0Log[firstRead + 1]);
+  };
+
+  const auto copy = dev.getConfig();
+  TEST_ASSERT_TRUE(dev.begin(copy).ok());
+  checkReinit(2);
+  TEST_ASSERT_TRUE(dev.begin(dev.getConfig()).ok());
+  checkReinit(4);
+  const auto& alias = dev.getConfig();
+  TEST_ASSERT_TRUE(dev.begin(alias).ok());
+  checkReinit(6);
+
+  cfg.i2cWriteRead = nullptr;
+  TEST_ASSERT_EQUAL_UINT8(Err::INVALID_CONFIG, dev.begin(cfg).code);
+  TEST_ASSERT_EQUAL_UINT8(DriverState::UNINIT, dev.state());
+  TEST_ASSERT_FALSE(dev.isInitialized());
+  TEST_ASSERT_EQUAL_UINT32(8, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
 }
 
 void test_driver_state_alias_matches_state() {
@@ -1382,6 +1435,222 @@ void test_read_last_address() {
   uint8_t value = 0;
   TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
   TEST_ASSERT_EQUAL_HEX8(0xFB, value);
+}
+
+static void checkUnattributedLastRead(Driver& dev, FakeBus& bus, uint8_t expected) {
+  const SettingsSnapshot before = dev.getSettings();
+  const uint32_t reads = bus.readCalls;
+  const uint8_t index = bus.readLogCount;
+  uint8_t value = 0;
+  TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(expected, value);
+  TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT8(index + 1, bus.readLogCount);
+  TEST_ASSERT_EQUAL_UINT8(0, bus.readTxLenLog[index]);
+  TEST_ASSERT_EQUAL_UINT8(2, bus.readRxLenLog[index]);
+
+  const SettingsSnapshot after = dev.getSettings();
+  TEST_ASSERT_EQUAL_HEX8(before.cachedWiper, after.cachedWiper);
+  TEST_ASSERT_EQUAL_HEX8(before.cachedTcon, after.cachedTcon);
+  TEST_ASSERT_EQUAL(before.cachedWiperKnown, after.cachedWiperKnown);
+  TEST_ASSERT_EQUAL(before.cachedTconKnown, after.cachedTconKnown);
+  TEST_ASSERT_EQUAL(before.hardwareStateUncertain, after.hardwareStateUncertain);
+  TEST_ASSERT_FALSE(before.addressPointerKnown);
+  TEST_ASSERT_FALSE(after.addressPointerKnown);
+  TEST_ASSERT_EQUAL_UINT32(before.totalSuccess + 1, after.totalSuccess);
+  TEST_ASSERT_EQUAL_UINT32(before.totalFailures, after.totalFailures);
+}
+
+void test_addressed_timeout_loses_selection_before_or_after_command() {
+  for (Resolution resolution : {Resolution::Bits8, Resolution::Bits7}) {
+    for (bool late : {true, false}) {
+      FakeBus bus;
+      bus.wiper = 0x42;
+      bus.resolution = resolution;
+      Config cfg = makeConfig(bus);
+      cfg.offlineThreshold = 5;
+      Driver dev;
+      TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+      uint8_t value = 0;
+      TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+      TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
+      TEST_ASSERT_EQUAL_HEX8(cmd::REG_WIPER0, dev.getSettings().addressPointer);
+
+      bus.readError = Status::Error(Err::I2C_TIMEOUT, "TCON timeout", -41);
+      if (late) {
+        bus.failReadAfterCommandCall = bus.readCalls + 1;
+      } else {
+        bus.failReadCall = bus.readCalls + 1;
+      }
+      const Status st = dev.readTcon(value);
+      TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, st.code);
+      TEST_ASSERT_EQUAL_INT32(-41, st.detail);
+      TEST_ASSERT_EQUAL_HEX8(0x42, value);
+      TEST_ASSERT_EQUAL_UINT32(4, bus.readCalls);
+      TEST_ASSERT_EQUAL_HEX8(late ? cmd::REG_TCON0 : cmd::REG_WIPER0, bus.lastReg);
+      const SettingsSnapshot failed = dev.getSettings();
+      TEST_ASSERT_EQUAL_UINT8(DriverState::DEGRADED, failed.state);
+      TEST_ASSERT_EQUAL_UINT32(1, failed.totalSuccess);
+      TEST_ASSERT_EQUAL_UINT32(1, failed.totalFailures);
+      TEST_ASSERT_FALSE(failed.hardwareStateUncertain);
+      TEST_ASSERT_TRUE(failed.cachedWiperKnown && failed.cachedTconKnown);
+      TEST_ASSERT_EQUAL_HEX8(0x42, failed.cachedWiper);
+      TEST_ASSERT_EQUAL_HEX8(0xFF, failed.cachedTcon);
+      checkUnattributedLastRead(dev, bus, late ? 0xFF : 0x42);
+      TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
+    }
+  }
+}
+
+void test_rejected_addressed_frames_require_valid_reselection() {
+  enum class Fault { Msb, Tcon, Wiper };
+  for (Fault fault : {Fault::Msb, Fault::Tcon, Fault::Wiper}) {
+    FakeBus bus;
+    bus.resolution = Resolution::Bits7;
+    bus.wiper = 0x42;
+    Driver dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());  // TCON selected
+    const uint8_t target = fault == Fault::Wiper ? cmd::REG_WIPER0 : cmd::REG_TCON0;
+    uint8_t value = 0;
+    if (target == cmd::REG_TCON0) {
+      TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+    }
+    if (fault == Fault::Msb) {
+      bus.readMsb = 1;
+    } else if (fault == Fault::Tcon) {
+      bus.tcon = 0x0F;
+    } else {
+      bus.wiper = 0x80;
+    }
+    value = 0xAA;
+    TEST_ASSERT_EQUAL_UINT8(Err::REGISTER_MISMATCH, dev.readRegister(target, value).code);
+    TEST_ASSERT_EQUAL_HEX8(0xAA, value);
+    TEST_ASSERT_EQUAL_HEX8(target, bus.lastReg);
+    TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
+
+    // Unknown selection skips register validation but still enforces the MSB.
+    bus.wiper = 0x43;
+    bus.tcon = 0xFB;
+    bus.readMsb = 1;
+    TEST_ASSERT_EQUAL_UINT8(Err::REGISTER_MISMATCH, dev.readLastAddress(value).code);
+    TEST_ASSERT_EQUAL_HEX8(0xAA, value);
+    bus.readMsb = 0;
+    checkUnattributedLastRead(dev, bus, readFakeReg(&bus, target));
+    TEST_ASSERT_TRUE(dev.readRegister(target, value).ok());
+    TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
+    TEST_ASSERT_EQUAL_HEX8(target, dev.getSettings().addressPointer);
+  }
+}
+
+void test_probe_timeout_loses_selection_without_tracking_health() {
+  FakeBus bus;
+  bus.wiper = 0x41;
+  Driver dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  bus.wiper = 0x42;
+  bus.failReadAfterCommandCall = bus.readCalls + 1;
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "probe timeout", -42);
+  const Status st = dev.probe();
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, st.code);
+  TEST_ASSERT_EQUAL_INT32(-42, st.detail);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_WIPER0, bus.lastReg);
+  const SettingsSnapshot snap = dev.getSettings();
+  TEST_ASSERT_EQUAL_UINT8(DriverState::READY, snap.state);
+  TEST_ASSERT_EQUAL_UINT32(0, snap.totalFailures);
+  TEST_ASSERT_EQUAL_UINT32(0, snap.totalSuccess);
+  TEST_ASSERT_TRUE(snap.lastError.ok());
+  TEST_ASSERT_TRUE(snap.cachedWiperKnown && snap.cachedTconKnown);
+  TEST_ASSERT_EQUAL_HEX8(0x41, snap.cachedWiper);
+  TEST_ASSERT_EQUAL_HEX8(0xFF, snap.cachedTcon);
+  checkUnattributedLastRead(dev, bus, 0x42);
+}
+
+void test_unknown_last_read_cannot_verify_pending_wiper_write() {
+  FakeBus bus;
+  Driver dev;
+  TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+  bus.writeError = Status::Error(Err::I2C_TIMEOUT, "write timeout", -43);
+  bus.writeErrorAfterMutationRemaining = 1;
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, dev.writeWiper(0x43).code);
+  TEST_ASSERT_EQUAL_HEX8(0x43, bus.wiper);
+  TEST_ASSERT_TRUE(dev.probe().ok());
+  TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
+  TEST_ASSERT_FALSE(dev.getSettings().cachedWiperKnown);
+
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "TCON timeout", -44);
+  bus.failReadAfterCommandCall = bus.readCalls + 1;
+  uint8_t value = 0;
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, dev.readTcon(value).code);
+  checkUnattributedLastRead(dev, bus, 0xFF);
+  TEST_ASSERT_FALSE(dev.getSettings().cachedWiperKnown);
+  TEST_ASSERT_TRUE(dev.readTcon(value).ok());
+  TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, dev.hardwareStateUncertainError().code);
+  TEST_ASSERT_EQUAL_INT32(-43, dev.hardwareStateUncertainError().detail);
+  TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x43, value);
+  TEST_ASSERT_FALSE(dev.hardwareStateUncertain());
+}
+
+void test_address_pointer_guards_preserve_selection_until_transfer() {
+  FakeBus bus;
+  Config cfg = makeConfig(bus);
+  cfg.offlineThreshold = 1;
+  Driver dev;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  uint8_t value = 0;
+  TEST_ASSERT_EQUAL_UINT8(Err::INVALID_PARAM, dev.readRegister(0x01, value).code);
+  TEST_ASSERT_EQUAL_UINT32(2, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_TCON0, dev.getSettings().addressPointer);
+
+  // The adapter can also reject a request before sending a command.
+  bus.failReadCall = bus.readCalls + 1;
+  bus.readError = Status::Error(Err::UNSUPPORTED, "local rejection");
+  TEST_ASSERT_EQUAL_UINT8(Err::UNSUPPORTED, dev.readWiper(value).code);
+  TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_EQUAL_HEX8(cmd::REG_TCON0, dev.getSettings().addressPointer);
+  TEST_ASSERT_EQUAL_UINT32(0, dev.totalFailures());
+
+  bus.failReadAfterCommandCall = bus.readCalls + 1;
+  bus.readError = Status::Error(Err::I2C_TIMEOUT, "offline timeout");
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, dev.readWiper(value).code);
+  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.readLastAddress(value).code);
+  TEST_ASSERT_EQUAL_UINT32(4, bus.readCalls);
+  TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
+}
+
+void test_snapshot_second_read_timeout_loses_selection() {
+  for (bool job : {false, true}) {
+    FakeBus bus;
+    Driver dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    bus.failReadAfterCommandCall = bus.readCalls + 2;
+    bus.readError = Status::Error(Err::I2C_TIMEOUT, "snapshot timeout", -45);
+    Status st;
+    if (job) {
+      TEST_ASSERT_TRUE(dev.startReadSnapshotJob().ok());
+      TEST_ASSERT_TRUE(dev.pollJob(0, 1).inProgress());
+      TEST_ASSERT_EQUAL_UINT32(3, bus.readCalls);
+      st = dev.pollJob(1, 1);
+      const JobSnapshot snap = dev.getJobSnapshot();
+      TEST_ASSERT_FALSE(snap.active);
+      TEST_ASSERT_FALSE(snap.registersValid);
+      TEST_ASSERT_EQUAL_UINT8(1, snap.instructionsCompleted);
+      TEST_ASSERT_EQUAL_UINT8(1, snap.lastPollInstructions);
+    } else {
+      RegisterSnapshot snap{0x41, 0xFB};
+      st = dev.readSnapshot(snap);
+      TEST_ASSERT_EQUAL_HEX8(0x41, snap.wiper);
+      TEST_ASSERT_EQUAL_HEX8(0xFB, snap.tcon);
+    }
+    TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, st.code);
+    TEST_ASSERT_EQUAL_INT32(-45, st.detail);
+    TEST_ASSERT_EQUAL_UINT32(4, bus.readCalls);
+    TEST_ASSERT_EQUAL_HEX8(cmd::REG_TCON0, bus.lastReg);
+    checkUnattributedLastRead(dev, bus, 0xFF);
+  }
 }
 
 void test_i2c_reset_and_restore_defaults() {
@@ -2911,6 +3180,7 @@ int main() {
   RUN_TEST(test_begin_preserves_transport_status_except_address_nack);
   RUN_TEST(test_begin_address_matrix);
   RUN_TEST(test_begin_reads_and_caches_registers);
+  RUN_TEST(test_begin_accepts_its_own_config_reference);
   RUN_TEST(test_driver_state_alias_matches_state);
   RUN_TEST(test_get_settings_is_cache_only_and_bus_silent);
   RUN_TEST(test_read_snapshot_does_not_partially_overwrite_output_on_failure);
@@ -2942,6 +3212,12 @@ int main() {
   RUN_TEST(test_recover_job_keeps_offline_latch_until_full_readback);
   RUN_TEST(test_direct_register_access_rejects_reserved);
   RUN_TEST(test_read_last_address);
+  RUN_TEST(test_addressed_timeout_loses_selection_before_or_after_command);
+  RUN_TEST(test_rejected_addressed_frames_require_valid_reselection);
+  RUN_TEST(test_probe_timeout_loses_selection_without_tracking_health);
+  RUN_TEST(test_unknown_last_read_cannot_verify_pending_wiper_write);
+  RUN_TEST(test_address_pointer_guards_preserve_selection_until_transfer);
+  RUN_TEST(test_snapshot_second_read_timeout_loses_selection);
   RUN_TEST(test_i2c_reset_and_restore_defaults);
   RUN_TEST(test_i2c_reset_ok_from_degraded_does_not_mark_ready_without_device_read);
   RUN_TEST(test_i2c_reset_ok_then_device_read_success_returns_ready);

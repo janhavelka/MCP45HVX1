@@ -150,6 +150,8 @@ public:
 
   /// Initialize the driver with configuration.
   ///
+  /// The configuration is copied before the driver resets its state. Passing
+  /// getConfig() from this instance reapplies the same startup policy.
   /// By default this only reads Wiper/TCON to verify presence and cache state.
   /// It does not delay for POR/BOR; applications must ensure rails, reset, SHDN,
   /// and WLAT are stable before calling begin().
@@ -286,7 +288,9 @@ public:
     return _driverState == DriverState::READY || _driverState == DriverState::DEGRADED;
   }
 
-  /// @return Active configuration snapshot.
+  /// @return Reference to the driver's configuration, valid for its lifetime.
+  /// begin() and end() replace its contents. Copy by value to retain a snapshot.
+  /// Callback contexts remain non-owning.
   const Config& getConfig() const { return _config; }
 
   /// @return Copy of current settings, health counters, and register-cache state.
@@ -518,6 +522,8 @@ public:
   // =========================================================================
 
   /// Read a documented volatile register directly.
+  /// A transport failure can leave the address pointer unknown. A rejected
+  /// response preserves a known selection only for the same register.
   /// @param reg Register address; only implemented volatile registers are accepted.
   /// @param value Receives the raw register byte.
   /// @return Status::Ok() on a valid register read.
@@ -531,6 +537,9 @@ public:
   Status writeRegister(uint8_t reg, uint8_t value);
 
   /// Read the register addressed by the device's current address pointer.
+  /// With a known selection, validate and verify that register. With an
+  /// unknown selection, check only the frame and return its low byte without
+  /// updating caches, identifying the register or clearing write uncertainty.
   /// @param value Receives the raw byte read using the last-address format.
   /// @return Status::Ok() on a valid readback.
   Status readLastAddress(uint8_t& value);

@@ -4,7 +4,22 @@ Originally reviewed on 2026-12-25 at `b75382635f59`. Rechecked on 2026-12-27
 at [`93ec952d76d9`](https://github.com/janhavelka/MCP45HVX1/commit/93ec952d76d9a2ace4d69caf83b9c728f0569383).
 The driver, examples and tests were unchanged between those revisions.
 
-| Finding | Verdict | What a caller can observe |
+## Resolution
+
+Both driver findings are fixed in the Unreleased code. The observations
+below describe the audited revisions.
+
+1. Raw and tracked reads now share selection and validation rules.
+   `test_addressed_timeout_loses_selection_before_or_after_command` covers
+   both timeout phases. `test_unknown_last_read_cannot_verify_pending_wiper_write`
+   checks that an unidentified byte cannot clear write uncertainty.
+2. `begin()` copies its argument before resetting the driver.
+   `test_begin_accepts_its_own_config_reference` covers direct reuse, a saved
+   reference, a separate copy and invalid input.
+
+## Original findings
+
+| Finding | Verdict at review | What a caller could observe |
 | --- | --- | --- |
 | 1. Stale address pointer | **Keep, medium** | A later receive-only read can silently update the wrong cache or clear a pending verification. The failure depends on which register the device selected. |
 | 2. Aliased configuration | **Keep, low** (was medium) | Reusing the driver's own configuration reference fails explicitly before I2C. A value copy works. |

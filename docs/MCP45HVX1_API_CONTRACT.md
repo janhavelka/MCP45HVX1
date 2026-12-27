@@ -105,6 +105,25 @@ probe or retry attempts to reconstruct a failed transaction's history.
 - `writeWiperFraction()` rejects NaN and values outside `0.0..1.0`; it does not
   clamp output-changing requests.
 
+## Address Pointer And Last-Address Reads
+
+The device can accept the register command before a combined read times out.
+It retains the selected address across Stop and repeated Start (DS20005304B
+§7.5, Figures 7-4 and 7-5, note 3). The driver treats the pointer as unknown
+after an addressed read fails in transport. A local rejection before I2C
+leaves it unchanged.
+A malformed response cannot establish a selection. It preserves a previously
+known selection only when the attempted register was already selected.
+These rules apply to both tracked reads and the raw read in `probe()`.
+
+`readLastAddress()` receives two bytes without sending a command. It checks
+the MSB when `requireReadMsbZero` is enabled. If `addressPointerKnown` is
+true, it also validates the selected register and a successful read verifies
+that register's cache. Otherwise it returns the low byte without assigning it
+to either register. Both caches, their known flags and pending write checks
+stay unchanged. The pointer remains unknown until an operation establishes
+the selection again, such as a successful addressed read.
+
 ## Uncertainty Model
 
 If a state-changing write reaches I2C and then fails ambiguously, the driver
@@ -134,9 +153,10 @@ Uncertainty clears only by evidence:
 
 ## Begin And Startup Writes
 
-`begin()` validates configuration and reads Wiper/TCON before any optional
-startup write is attempted. By default, `begin()` is read-only and sends no
-output-changing writes.
+`begin()` copies its argument before resetting driver state. It then validates
+the configuration and reads Wiper/TCON before any optional startup write.
+`dev.begin(dev.getConfig())` is supported and repeats the configured startup
+checks and any explicitly enabled writes. The default configuration is read-only.
 
 Startup Wiper and TCON writes are enabled only by explicit output-changing
 config fields:
@@ -182,8 +202,10 @@ the original error and preserves enough runtime state for `readWiper()`,
 - `getSettings()` and `getSettings(SettingsSnapshot&)` expose the active
   copied config, lifecycle state, cache-known flags, address-pointer knowledge,
   health counters, and hardware-uncertainty status without issuing I2C traffic.
-- `getConfig()` returns the active copied `Config`; callback pointers and user
-  contexts remain non-owning.
+- `getConfig()` returns a `const Config&` to storage owned by the instance.
+  The reference lasts for the instance's lifetime and reflects changes made
+  by `begin()` and `end()`. Use `auto saved = dev.getConfig()` for a snapshot.
+  Copies still refer to the same non-owning callbacks and user contexts.
 - `state()` and `driverState()` return the same `DriverState`.
 - `isInitialized()` reports whether runtime config/transport state is retained.
   A failed optional startup write may leave this true for diagnostics.
