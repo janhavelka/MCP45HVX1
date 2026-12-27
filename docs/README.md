@@ -2,11 +2,8 @@
 
 Maintained documentation and vendor reference PDFs for the MCP45HVX1 driver.
 
-Current status: pre-production software package. Local software validation and
-ESP32-S2 safe-only HIL evidence exist. Output-changing behavior, high-voltage
-behavior, analog accuracy, SHDN/WLAT physical behavior, fault injection, rail
-cycling, General Call safety, and production release approval remain
-evidence-gated.
+This package is pre-production. The [hardware validation guide](MCP45HVX1_HARDWARE_VALIDATION.md)
+records the earlier ESP32-S2 safe-only runs and the physical tests still open.
 
 ## Maintained Docs
 
@@ -17,8 +14,6 @@ evidence-gated.
 | [`MCP45HVX1_HARDWARE_VALIDATION.md`](MCP45HVX1_HARDWARE_VALIDATION.md) | Hardware/HIL evidence procedure for address straps, POR/BOR, analog output, SHDN/WLAT, safe loads, and General Call isolation. |
 | [`MCP45HVX1_RELEASE_CHECKLIST.md`](MCP45HVX1_RELEASE_CHECKLIST.md) | Release gates for repository state, versioning, checks, packaging, CI, hardware evidence, and signoff. |
 | [`IDF_PORT.md`](IDF_PORT.md) | ESP-IDF component/example boundary, command parity, and build evidence rules. |
-| [Functional audit](functional-audit-2026-12-25.md) | Reproductions, fixes and regression tests for register selection and configuration reuse. |
-| [Retained branch review](RETAINED_BRANCH_AUDIT.md) | Individual verdicts for the 18 historical findings, remaining qualification work and branch history. |
 
 Repository-wide user and release information lives in
 [`../README.md`](../README.md), [`../CHANGELOG.md`](../CHANGELOG.md), and
@@ -26,7 +21,7 @@ Repository-wide user and release information lives in
 
 ## Reference PDFs
 
-Vendor PDFs live under [`reference-pdfs/`](reference-pdfs/) for traceability and
+Vendor PDFs live under `docs/reference-pdfs/` in the repository for traceability and
 manual review. They are excluded from PlatformIO and ESP-IDF package exports.
 
 - `MCP45HVX1-Data-Sheet-DS20005304.pdf` (Rev B) — the normative source for

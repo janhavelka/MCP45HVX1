@@ -26,7 +26,7 @@ native-IDF boundary and command coverage.
 
 ## CLI Behavior
 
-The native ESP-IDF CLI mirrors the Arduino diagnostic CLI behavior:
+Both examples support the following diagnostic commands and input rules.
 
 - command input is normalized to lowercase and split on whitespace
 - `help <command>` and `? <command>` show aliases, safety, syntax, and examples
@@ -36,9 +36,12 @@ The native ESP-IDF CLI mirrors the Arduino diagnostic CLI behavior:
   `max`; long-form terminal-mode aliases agree between the examples
 - `color on|off` controls ANSI status/warning output
 - `selftest safe` remains read-only
-- `selftest output` is explicit, output-changing, verifies writes, restores
-  baseline Wiper/TCON state, and marks uncertainty on restore failure
-- `stress` is read-only; `stress_mix` is output-changing and state-restoring
+- `stress` is read-only
+- `selftest output` and `stress_mix` change output and attempt to restore
+  and verify the Wiper/TCON baseline. Check the restore result and measure
+  the output. The examples can use different intermediate Wiper codes.
+- direct writes such as `wiper <code>` take effect without an arming command
+  and can leave the register changed
 - `state`, `drv`/`health`, and `cfg` expose address, variant, resolution, RAB,
   cache-known flags, last status, and uncertainty
 - `gc arm` prints bus-wide, DS80000649B, and isolated-bus-evidence warnings

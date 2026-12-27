@@ -1,8 +1,7 @@
 # MCP45HVX1 API Contract
 
-This document is the authoritative public API contract for the current
-release. It describes software behavior only; it is not hardware
-validation evidence.
+This contract describes the unreleased 2.0.0 API. See the
+[migration notes](../CHANGELOG.md#unreleased) for changes since v1.1.0.
 
 ## Scope
 
@@ -23,13 +22,13 @@ not change.
 | `OK` | Operation succeeded |
 | `NOT_INITIALIZED` | `begin()` has not been called, or `end()` has been |
 | `INVALID_CONFIG` | A `Config` field is missing or invalid |
-| `INVALID_PARAM` | An argument is out of range for the configured variant |
+| `INVALID_PARAM` | Invalid argument, unsupported register address or missing job when polling |
 | `UNSUPPORTED` | The operation is disabled by configuration or has no callback |
 | `BUSY` | A poll job is active |
 | `OFFLINE` | The driver is latched offline; recovery is required |
 | `IN_PROGRESS` | `pollJob()` has work remaining; call it again |
 | `DEVICE_NOT_FOUND` | Presence check saw a definite address NACK |
-| `REGISTER_MISMATCH` | Readback did not match the documented register format |
+| `REGISTER_MISMATCH` | Readback violates the register format, resolution or required power-on defaults |
 | `I2C_NACK_ADDR` | Transport reported an address NACK |
 | `I2C_NACK_DATA` | Transport reported a data-byte NACK |
 | `I2C_TIMEOUT` | Transport reported a transaction timeout |
@@ -41,9 +40,9 @@ not change.
 `Status::detail` carries a transport-specific value and `Status::msg` a static
 string the driver never owns.
 
-The transport-detail codes are produced by application callbacks. The core maps
-only one of them: a definite address NACK during `begin()` or `probe()` becomes
-`DEVICE_NOT_FOUND`. Everything else is returned as the callback reported it.
+During the presence reads in `begin()` and `probe()`, the core maps a definite
+address NACK to `DEVICE_NOT_FOUND`. Other failures, including NACKs during
+optional startup writes, retain the transport status and detail.
 
 An adapter must preserve uncertainty when its framework cannot distinguish
 address and data NACKs. ESP-IDF 6.0.1 combines these into
@@ -84,10 +83,8 @@ probe or retry attempts to reconstruct a failed transaction's history.
 
 - The documented address range is `0x3C..0x3F` (DS20005304B §6.2.4,
   Table 6-2).
-- All other addresses are rejected. `0x5C..0x5F` are 8-bit *control bytes* of
-  the standard-voltage MCP45XX/46XX family, not 7-bit addresses of this part.
-  The former alternate-address option and CLI command have been removed.
-  See [`DEVICE_REFERENCE.md`](DEVICE_REFERENCE.md).
+- Pass the unshifted address to `Config::i2cAddress`. All other addresses
+  are rejected. See the [addressing guide](DEVICE_REFERENCE.md#i2c-addressing).
 - MCP45HV31 is modeled as 7-bit / 128 taps with POR/BOR Wiper default `0x3F`.
 - MCP45HV51 is modeled as 8-bit / 256 taps with POR/BOR Wiper default `0x7F`.
 - RAB selection is used for nominal helper math and terminal-current limits. It
@@ -136,7 +133,7 @@ preserves the original `Status`, marks affected cache entries unknown, and sets
 
 Uncertainty applies to Wiper/TCON/output-changing paths, including:
 
-- Wiper writes, percent/fraction helpers, increments, and decrements
+- Wiper writes, `writeWiperFraction()`, increments and decrements
 - TCON writes, terminal helpers, and TCON software-shutdown helpers
 - raw writes to Wiper0/TCON0
 - reset/default helpers that write volatile state
@@ -147,13 +144,15 @@ device-not-found results are treated as no device accepting the transaction and
 do not set uncertainty. Timeouts, bus errors, data NACKs, and generic I2C errors
 after an attempted write can leave physical state uncertain.
 
-Uncertainty clears only by evidence:
+Within a session, clear uncertainty with either of the following.
 
 - a successful readback of each affected volatile register, or
 - a successful `recover()`/readback path that verifies all unknown affected
   volatile state.
 
-`resetI2cState()` does not clear uncertainty.
+`resetI2cState()` does not clear uncertainty. Both `end()` and a new `begin()`
+discard the previous session's cache, health, uncertainty and job state,
+even during an active job. Neither rolls back any writes already sent.
 
 ## Begin And Startup Writes
 
@@ -162,13 +161,10 @@ the configuration and reads Wiper/TCON before any optional startup write.
 `dev.begin(dev.getConfig())` is supported and repeats the configured startup
 checks and any explicitly enabled writes. The default configuration is read-only.
 
-Startup Wiper and TCON writes are enabled only by explicit output-changing
-config fields:
-
-- `Config::writeInitialTcon`
-- `Config::initialTcon`
-- `Config::writeInitialWiper`
-- `Config::initialWiperCode`
+`Config::writeInitialTcon` enables a write of `initialTcon`.
+`Config::writeInitialWiper` enables a write of `initialWiperCode`.
+Setting the values alone leaves writes disabled. `requirePowerOnDefaults`
+checks both original values before either write.
 
 When both writes are requested, `begin()` uses the TCON readback to order
 them. It writes the wiper before leaving software shutdown or enabling any
@@ -184,18 +180,21 @@ the original error and preserves enough runtime state for `readWiper()`,
 
 ## Probe, Reset, And Recover
 
-- `probe()` is diagnostic. It performs a raw Wiper read and does not update
-  health counters, Wiper/TCON cache, or READY/DEGRADED/OFFLINE state.
-- `resetI2cState()` runs the optional bus-reset callback. A successful callback
-  is not device proof and does not mark a driver READY by itself.
+- `probe()` performs a raw Wiper read. It can change the address pointer but
+  leaves health counters, register caches, pending verification and driver
+  state unchanged.
+- `resetI2cState()` returns `UNSUPPORTED` if no reset callback is configured.
+  Once the callback starts, the address pointer is unknown even on failure.
+  A successful reset leaves health and the OFFLINE latch unchanged.
 - `recover()` does not call `busReset`. It performs tracked Wiper and TCON
   reads. Both must succeed before `recover()` returns OK and marks the driver
   READY.
 - `restorePowerOnDefaults()` writes Wiper 0 first, then TCON0. The default TCON
   connects every terminal, so writing it first would connect the terminals
   while Wiper 0 still holds the previous code.
-- Partial recovery keeps any unverified cache entry unknown and preserves
-  uncertainty for that state.
+- Each successful tracked read refreshes its register independently. If the
+  TCON read fails, the Wiper result stands and the TCON cache and any
+  pending TCON verification retain their previous state.
 - If recovery starts from OFFLINE and later fails, the OFFLINE latch is
   restored.
 
@@ -213,8 +212,8 @@ the original error and preserves enough runtime state for `readWiper()`,
 - `state()` and `driverState()` return the same `DriverState`.
 - `isInitialized()` reports whether runtime config/transport state is retained.
   A failed optional startup write may leave this true for diagnostics.
-- `isOnline()` reports READY or DEGRADED. OFFLINE blocks normal bus-touching
-  APIs until recovery.
+- `isOnline()` reports READY or DEGRADED even when a write still needs
+  verification. OFFLINE blocks normal bus operations until recovery.
 - `lastOkMs()`, `lastErrorMs()`, `lastError()`, `consecutiveFailures()`,
   `totalFailures()`, and `totalSuccess()` expose tracked health information.
   Local `INVALID_CONFIG`, `INVALID_PARAM`, `NOT_INITIALIZED`, and
@@ -254,7 +253,9 @@ work per owner-task poll:
 The legacy `tick()` function is retained as a deprecated, source-compatible
 no-op. It does not advance jobs; applications must call `pollJob()` explicitly.
 
-One register read or command-write chunk is one instruction. Snapshot jobs read
+One register read or command-write chunk is one instruction. A zero budget
+leaves an active job in progress without issuing I2C traffic. With a budget
+of two or more, snapshot and recovery jobs can finish in one poll. These jobs read
 Wiper and TCON as separate instructions. Terminal jobs expose the TCON
 read-modify-write sequence as separate read and write instructions, or complete
 after the read when the requested bit already matches. Wiper step jobs split
@@ -266,8 +267,10 @@ the job state, returns `INVALID_PARAM`. Once a job completes, repeated polls
 return its final status. A zero-step increment/decrement publishes its own
 successful completed snapshot.
 
-While a job is active, other bus-touching public APIs return `Err::BUSY` without
-issuing I2C traffic. `JobSnapshot` reports job type, active state,
+While a job is active, competing bus operations return `Err::BUSY` without
+issuing I2C traffic. Local argument checks may reject a request earlier.
+The lifecycle resets described above still apply.
+`JobSnapshot` reports job type, active state,
 output-changing classification, planned and completed instructions, the last
 poll's attempted instruction count, final status, and completed readback
 registers for snapshot/recover jobs.
@@ -285,7 +288,8 @@ read and clears only after the second TCON read succeeds.
 
 Raw writes and General Call helpers are output-changing. General Call frames are
 broadcast and not device-specific; success does not prove the local device was
-the only responder. The core General Call helpers are disabled unless
+the only responder. A successful broadcast invalidates the affected cache
+and address pointer. The core General Call helpers are disabled unless
 `Config::allowGeneralCall` is explicitly true. When disabled, they return
 `UNSUPPORTED` without issuing bus traffic or changing cache/uncertainty state.
 The configuration gate is checked before the OFFLINE latch, so a disabled
@@ -302,7 +306,7 @@ policy decision rather than inheriting that example policy blindly.
 ## CLI Wiper Presets And Migration
 
 Both diagnostic CLIs write these exact register codes. All three commands
-change the analog output and reject trailing arguments.
+can change the analog output and reject trailing arguments.
 
 | Resolution | `zero` | `mid` (POR midpoint) | `max` |
 |---|---:|---:|---:|
@@ -321,5 +325,6 @@ override the physical output.
 
 Software cannot enforce analog rail voltage, terminal current, load impedance,
 thermal limits, or external circuit response. Use low-voltage safe-load testing
-before high-voltage testing, measure P0A/P0W/P0B behavior externally, and keep
-output-changing CLI/HIL commands opt-in and state-restoring.
+before high-voltage testing and measure P0A/P0W/P0B externally. Direct CLI
+writes can leave the output changed. Capture the baseline before testing,
+then restore and verify it or record the output as uncertain.

@@ -1,11 +1,10 @@
 # MCP45HVX1 Device Reference
 
-Device facts the driver depends on, and the assumptions it makes where the
-sources are ambiguous. Source PDFs are in [`reference-pdfs/`](reference-pdfs/).
-
-Primary source: **DS20005304B** (Rev B, © 2014-2023). Errata gate:
-**DS80000649B** (Rev B, 7/2015). Section and table numbers below refer to
-DS20005304B. This file is not hardware validation evidence.
+Section and table numbers refer to Microchip's
+[DS20005304B data sheet](https://ww1.microchip.com/downloads/aemDocuments/documents/MSLD/ProductDocuments/DataSheets/MCP45HVX1-Data-Sheet-DS20005304.pdf).
+Also review the [DS80000649B silicon errata](https://ww1.microchip.com/downloads/aemDocuments/documents/OTH/ProductDocuments/Errata/80000649B.pdf).
+The repository keeps both revisions in `docs/reference-pdfs/`. Qualification
+results belong in the [hardware validation record](MCP45HVX1_HARDWARE_VALIDATION.md).
 
 ## Device Family
 
@@ -24,41 +23,16 @@ The driver treats the part as volatile-only. §4.4 states the memory space
 
 ## I2C Addressing
 
-**The 7-bit address range is `0x3C..0x3F`.** §6.2.4: "The A6:A2 address bits
-are fixed to `01111` and the device appends the value of following two address
-pins (A1 and A0)." Table 6-2 gives `0111 1'b + A1:A0`, and Figure 6-9 shows the
-same bit layout. Up to four devices can share a bus by strapping A1/A0.
+The driver and both CLIs accept **7-bit addresses `0x3C..0x3F`**. The five
+fixed bits `01111` are followed by A1 and A0 (§6.2.4, Table 6-2, Figure 6-9).
+The on-wire control byte is the address shifted left by one plus the R/W bit.
+For example, `0x3C` uses `0x78` for writes and `0x79` for reads. The
+`0x5C..0x5F` control bytes correspond to standard-voltage family addresses
+`0x2E..0x2F` (Table 6-2, Note 1).
 
-Table 6-2 Note 1 is the source of a common confusion:
-
-> The fixed portion of the I2C address is different than the
-> MCP44XX/MCP45XX/MCP46XX family (`0101 11'`, `0101 1'`, or `0101'`). This
-> allows the maximum number of both standard and high-voltage devices on the
-> single I2C bus.
-
-The second sentence is the point: the two families are given disjoint fixed
-bits *so that they can coexist*, not so that one may borrow the other's range.
-
-Decoding Note 1 in the same notation used for this part (the apostrophe ends
-the fixed portion; the remaining bits are strap pins, seven bits total):
-
-| Note 1 form | 7-bit address | 8-bit write control byte |
-|---|---|---|
-| `0101 11'` + A0 | `0x2E..0x2F` | `0x5C`, `0x5E` |
-| `0101 1'` + A1:A0 | `0x2C..0x2F` | `0x58`..`0x5E` |
-| `0101'` + A2:A1:A0 | `0x28..0x2F` | `0x50`..`0x5E` |
-
-So `0x5C..0x5F` are *control bytes* of the standard-voltage family, not 7-bit
-addresses. Earlier revisions of this repository treated `0x5C..0x5F` as a
-possible alternate 7-bit address range for MCP45HVX1. That reading was wrong
-twice: the values belong to a different family, and they were transcribed from
-the shifted control-byte column. As a 7-bit address `0x5C` is `0b1011100`,
-whose fixed bits `10111` match neither `01111` (high-voltage) nor any `0101x`
-(standard-voltage) form — it addresses no device in either family.
-
-The driver and both CLIs accept only `0x3C..0x3F`. The former alternate-address
-configuration field, diagnostic field, constants, and CLI command have been
-removed.
+Four strap combinations are available. Even with unique addresses, affected
+silicon can act on traffic intended for another client. See DS80000649B
+Issue 1 below before sharing a bus.
 
 A1/A0 are Schmitt-trigger inputs with no documented internal pull resistors and
 must be tied statically high or low (§6.1.3). SDA is open-drain and needs an
@@ -79,14 +53,14 @@ Table 4-7. The address field in the command byte is four bits, so only
 | `0x04` | Volatile TCON0 | Read, Write | `0xFF` |
 | `0x05`-`0x0F` | Reserved | none | - |
 
-Increment and decrement are valid only on Wiper 0 (§7.1). Any invalid
-address/command combination is NACKed and puts the device into an error state
-that only a Start condition clears (§4.4.1.1, §7.3). The driver rejects
-reserved addresses before issuing any I2C traffic.
+Increment and decrement are valid only on Wiper 0 (§7.1). In normal addressed operation,
+an invalid address/command combination produces a NACK and puts the device in
+an error state until a Start (§4.4.1.1, §7.3). The driver rejects reserved
+addresses before issuing I2C traffic. General Call has separate errata.
 
 Table 7-2 prints the reserved range as `05h-FFh` and several figures mention a
-wiper at address `01h`. Both are boilerplate inherited from the dual-pot
-MCP46XX datasheet; Table 4-7 governs and `0x01` is reserved on this part.
+wiper at address `01h`. Use the four-bit field
+and Table 4-7 for this device. Address `0x01` is reserved.
 
 ## Command Byte
 
@@ -111,7 +85,7 @@ says the device ignores them.
 - **Write** (§7.4.1, Figure 7-2): `S, addr+W, cmd, data, P` — three bytes.
   A Stop or Restart before the data ACK aborts the write; nothing is stored.
 - **Increment / decrement** (§7.6-7.7): `S, addr+W, cmd [, cmd ...], P`. The
-  wiper moves after each command acknowledge. The datasheet sets no limit on
+  Wiper register steps toward its limit after each command ACK. The datasheet sets no limit on
   the number of repeats; `cmd::MAX_COMMAND_CHUNK` bounds what the driver emits
   so one transaction fits a typical transport buffer.
 - **Random read** (§7.5, Figure 7-5): `S, addr+W, cmd(read), Sr, addr+R,
@@ -120,8 +94,7 @@ says the device ignores them.
   — no write phase and no command byte at all. The driver issues this as a
   write-read with a zero-length TX phase.
 
-**Reads always return two bytes.** §7.5 Note: "The MSB of the 16 read bits is
-all 0's to maintain read command format compatibility". The driver enforces
+Each register read returns a two-byte frame (§7.5). The driver enforces
 `byte0 == 0x00` by default (`Config::requireReadMsbZero`) and returns `byte1`
 as the register value. This holds for TCON0 as well as Wiper 0.
 
@@ -144,10 +117,8 @@ interface of every MCP45HVX1 on the bus (§6.2.1.5).
 Increment and decrement **saturate**; they do not wrap (§7.6, §7.7, Tables 7-4
 and 7-5). The driver's cached wiper prediction saturates identically.
 
-§7.6's prose says the value increments "up to `100h` … and `80h`". That
-contradicts Table 5-2, Table 7-4, §5.1, and the 256/128-tap specification; it
-is inherited from the 257-tap MCP4xx1 family. The correct maxima are `0xFF` and
-`0x7F`, which is what the driver enforces.
+Use the maxima in Tables 5-2 and 7-4 (`0xFF` and `0x7F`). The extra step
+suggested in the prose of §7.6 would exceed the implemented resolution.
 
 ## TCON0
 
@@ -175,8 +146,9 @@ Driver presets:
 | Wiper floating | `0xFD` |
 | Software shutdown | `0xF7` |
 
-Any other valid combination decodes as `TerminalMode::Custom`, which is a
-decode result only and is rejected by `setTerminalMode()`.
+All values with `R0HW = 0` decode as software shutdown, including `0xF0..0xF6`.
+With `R0HW = 1`, unlisted combinations decode as `TerminalMode::Custom`.
+`setTerminalMode()` accepts only the named presets above.
 
 ## SHDN And WLAT
 
@@ -275,11 +247,15 @@ no measured voltage, load, or thermal input, and the diagnostic CLI cannot
 assume a 36 V rheostat. Applications must enforce their measured circuit's
 limits and verify them externally.
 
-Rails: `VL` 1.8-5.5 V; `V+ − V−` recommended operating span 10-36 V, never
-above 36 V; `VL − V−` must not exceed 5.5 V; DGND and all terminal voltages
-must stay between `V−` and `V+`; operating temperature −40 to +125 °C. The
-`VL − V− ≤ 5.5 V` rule is easy to violate in dual-supply designs — `V− = −12 V`
-with `VL = 3.3 V` is a 15.3 V delta and out of spec.
+Check the two supplies separately (pp. 2 and 4, DC characteristics Notes 4
+and 16, §4.1 Figure 4-2).
+
+- Measure the digital supply **`VL − DGND`**. Its operating range is 2.7–5.5 V,
+  extending down to 1.8 V when `VL − V− ≥ 2.7 V`. Check the speed limits below.
+- The analog span `V+ − V−` is 10–36 V. Unless otherwise specified, the
+  analog performance specifications apply from a 20 V span.
+- Keep `V− ≤ DGND ≤ VL ≤ V+` and each of P0A, P0W and P0B within the analog
+  rails. The operating temperature range is −40 to +125 °C.
 
 Software cannot enforce any of this. Use the hardware validation procedure
 before claiming analog, high-voltage, or safe-load behavior.
@@ -357,8 +333,9 @@ device-specific.
 ## Errata Gate — DS80000649B
 
 Three issues, all in the I2C interface, documented against Rev A1 silicon. The
-errata lists no per-issue fix status for Rev A2. Marking guide: date code
-`1518NNN` and earlier is Rev A1; `1520NNN` and later is Rev A2.
+errata lists no per-issue fix status for Rev A2. Table B-1 identifies
+`1518NNN` and earlier as Rev A1 and `1520NNN` and later as Rev A2. It leaves
+`1519NNN` unclassified.
 
 1. **Cross-client data capture.** "The MCP45HVX1 interface will accept the
    serial data that was intended for other devices on the I2C bus" whenever
@@ -367,8 +344,8 @@ errata lists no per-issue fix status for Rev A2. Marking guide: date code
    on SDA. **Workaround: a dedicated bus with no other I2C devices.** This is
    the broadest issue and applies to *all* traffic, not just General Call.
 2. **General Call address decode.** Invalid address/command combinations in the
-   second byte do not abort; the device substitutes the address from the
-   previous valid command, ACKs, and executes. Workaround: separate bus.
+   second byte can reuse the previous valid address. If that address is valid
+   for the command, the device ACKs and executes it. Use a separate bus.
 3. **Hardware General Call bit ignored.** Bit 0 of the second byte is not
    decoded, so a Hardware General Call whose upper bits match a device command
    is executed instead of skipped. **No workaround.**
@@ -408,20 +385,7 @@ Ordering codes encode resolution, nominal RAB, temperature grade (`E`,
 wiper defaults exist only through Microchip's non-standard authorization
 process; standard parts are mid-scale.
 
-## Known Source Contradictions
-
-Resolved by this reference; listed so a future reader does not rediscover them:
-
-| Item | Resolution |
-|---|---|
-| Address `0x3C-0x3F` vs `0x5C-0x5F` | `0x3C-0x3F`. `0x5C-0x5F` is the standard-voltage family, per Table 6-2 Note 1. |
-| §7.6 "increments to `100h` / `80h`" | Wrong. Maxima are `0xFF` / `0x7F`. |
-| Table 7-2 reserved range `05h-FFh` | Only `00h-0Fh` is addressable (4-bit address field). |
-| Figures naming a wiper at `01h` | MCP46XX boilerplate; `0x01` is reserved here. |
-| Figures 7-7/7-8 showing `AD4:AD1` | Typo; the field is always `AD3:AD0`. |
-| Random read 48 vs 40 bit clocks (Table 7-1 vs 7-3) | Unresolved in the datasheet; not load-bearing. |
-| Cover title mentions non-volatile memory | The accessible register map is volatile only (§4.4). |
-| Continuous-read pointer behavior | Never stated to auto-increment; do not assume it. |
+## Further Reading
 
 Typical performance curves (DS20005307A) are graph-only and must be read from
 the source PDF before being used as numeric requirements.

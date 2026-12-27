@@ -2,218 +2,164 @@
 
 [![CI](https://github.com/janhavelka/MCP45HVX1/actions/workflows/ci.yml/badge.svg)](https://github.com/janhavelka/MCP45HVX1/actions/workflows/ci.yml)
 
-Framework-neutral driver for the Microchip MCP45HV31 / MCP45HV51 high-voltage
-I2C digital potentiometer, usable both as a standalone bring-up tool for the
-part and as a component inside a larger firmware.
+C++ driver for Microchip MCP45HV31 and MCP45HV51 high-voltage I2C digital
+potentiometers. Read and write the volatile Wiper and TCON registers, step the
+wiper, configure terminals and monitor communication failures. The core uses
+no heap or framework APIs. Your application supplies the I2C callbacks and
+owns the bus, pins, locking, timeouts and power sequencing.
 
-The library core (`include/`, `src/`) has no framework dependency: it takes I2C
-and timing through `Config` callbacks and never touches `Wire`, ESP-IDF, GPIO,
-tasks, or delays. The bundled examples are ESP32 diagnostic CLIs and are not
-part of the library API.
+**Version status.** The latest published version is **v1.1.0**. This page
+describes the **unreleased 2.0.0** API on `main`. Review the
+[migration notes](CHANGELOG.md#unreleased) for breaking changes.
 
-> **Scope.** Software checks prove register-level and status behavior only.
-> Analog movement, terminal current, high-voltage operation, SHDN/WLAT physical
-> override, and General Call safety on a shared bus all require hardware
-> evidence — see [Hardware Validation](docs/MCP45HVX1_HARDWARE_VALIDATION.md).
+| Part | `Config::resolution` | Taps | Valid codes | Power-on Wiper |
+|---|---|---:|---|---|
+| MCP45HV31 | `Resolution::Bits7` | 128 | `0x00..0x7F` | `0x3F` |
+| MCP45HV51 | `Resolution::Bits8` | 256 | `0x00..0xFF` | `0x7F` |
 
-The latest published release is **v1.1.0**. This checkout also contains
-**Unreleased** changes; see the [migration notes](CHANGELOG.md#unreleased)
-before using its API. The next intended release is **2.0.0** because of the
-public API removals.
+Select the variant explicitly and use the 7-bit address `0x3C..0x3F` set by
+the A1/A0 straps. The driver defaults to MCP45HV51 at `0x3C`.
 
-## Features
-
-- **Injected I2C transport** — no `Wire` or ESP-IDF dependency in library code
-- **Volatile register API** — Wiper 0 and TCON0 read/write, plus raw register
-  and last-address reads
-- **Wiper commands** — direct write and documented INC/DEC step commands,
-  chunked into bounded transactions
-- **Terminal control** — potentiometer, rheostat, floating-wiper, and TCON
-  software-shutdown presets
-- **Health monitoring** — READY/DEGRADED/OFFLINE tracking with an explicit
-  `recover()` path out of OFFLINE
-- **Uncertainty tracking** — an ambiguous write failure marks the affected
-  register unknown until a readback proves otherwise
-- **Poll-chunked jobs** — bounded I2C work per call for cooperative schedulers
-- **General Call helpers** — broadcast wiper/TCON write and INC/DEC frames,
-  disabled unless explicitly opted in
-- **Variant helpers** — 7-bit/8-bit code limits, nominal resistance, ideal step
-  and terminal-current limits
-- **No heap allocation** in the core driver
-- **Native tests** — fake-bus protocol tests for register and command behavior
+> **Before connecting hardware.** Review the [device reference](docs/DEVICE_REFERENCE.md)
+> and [hardware validation procedure](docs/MCP45HVX1_HARDWARE_VALIDATION.md).
+> On affected Rev A1 silicon, traffic acknowledged by another client can be
+> interpreted as commands even with General Call disabled. Microchip's
+> DS80000649B Issue 1 workaround is a dedicated bus. Register readback cannot
+> confirm physical output when SHDN, WLAT or external circuitry overrides it.
+> Verify rails, terminal current and load limits externally. This software
+> remains pre-production.
 
 ## Installation
 
-### PlatformIO
+In a **PlatformIO** project, add this dependency to the environment for
+the published release. Replace `v1.1.0` with a reviewed commit SHA to use
+an unreleased revision.
 
 ```ini
 lib_deps =
-  https://github.com/janhavelka/MCP45HVX1.git
+  https://github.com/janhavelka/MCP45HVX1.git#v1.1.0
 ```
 
-### ESP-IDF Component
-
-The repository also builds as a pure ESP-IDF component. Add it as an extra
-component or dependency, include `MCP45HVX1/MCP45HVX1.h`, and supply
-`Config::i2cWrite` / `Config::i2cWriteRead` from your project-owned I2C master
-bus. See [ESP-IDF Port](docs/IDF_PORT.md).
-
-### Manual
-
-Copy `include/MCP45HVX1/` and `src/` into your project and add `include/` to
-the include path. That is the whole library.
-
-The Quick Start below also uses `examples/common/I2cTransport.h`, an
-example-only Arduino adapter. It includes its own headers relative to the
-repository root, so either add the repository root to your include path, copy
-the file and fix its includes, or write the two transport callbacks yourself —
-they are about thirty lines each.
+- **ESP-IDF** — Add the repository as a component and supply callbacks for
+  your I2C master. See the [ESP-IDF guide](docs/IDF_PORT.md).
+- **Manual** — Compile `src/MCP45HVX1.cpp` and add `include/` to the include
+  path. Include `MCP45HVX1/MCP45HVX1.h` in your application.
 
 ## Quick Start
 
+This read-only Arduino-ESP32 sketch uses the example adapter. Copy
+`examples/common/I2cTransport.h` from the same revision as the driver
+into your sketch directory. The adapter requires a Wire buffer of at least
+64 bytes. Adapt GPIO 8 (SDA), GPIO 9 (SCL), the address and resolution to
+your board. Ensure power and control pins are stable before initialization.
+
 ```cpp
+#include <Arduino.h>
 #include <Wire.h>
 #include "MCP45HVX1/MCP45HVX1.h"
-#include "examples/common/I2cTransport.h"
+#include "I2cTransport.h"
 
 MCP45HVX1::MCP45HVX1 pot;
 
-uint32_t nowMs(void*) {
-  return millis();
-}
-
 void setup() {
-  Wire.begin(8, 9);
-  Wire.setClock(400000);
+  Serial.begin(115200);
+  if (!Wire.begin(8, 9)) {
+    Serial.println("I2C setup failed");
+    return;
+  }
 
   MCP45HVX1::Config cfg;
   cfg.i2cWrite = transport::wireWrite;
   cfg.i2cWriteRead = transport::wireWriteRead;
   cfg.i2cUser = &Wire;
-  cfg.nowMs = nowMs;                              // otherwise timestamps stay 0
   cfg.i2cAddress = 0x3C;
   cfg.resolution = MCP45HVX1::Resolution::Bits8;  // MCP45HV51
 
-  if (!pot.begin(cfg).ok()) {
+  const auto status = pot.begin(cfg);
+  if (!status.ok()) {
+    Serial.printf("begin failed: %s (%ld)\n", status.msg, static_cast<long>(status.detail));
     return;
   }
 
-  MCP45HVX1::RegisterSnapshot snapshot;
-  if (!pot.readSnapshot(snapshot).ok()) {
-    return;
-  }
+  const auto settings = pot.getSettings();
+  Serial.printf("Wiper=0x%02X TCON=0x%02X\n",
+                static_cast<unsigned>(settings.cachedWiper),
+                static_cast<unsigned>(settings.cachedTcon));
 }
 
 void loop() {}
 ```
 
-`begin()` is read-only by default: it validates the configuration, reads
-Wiper/TCON to confirm the device is present, and caches them. It changes the
-analog output only if `writeInitialWiper` or `writeInitialTcon` is set.
+By default `begin()` reads Wiper then TCON and caches both. `getSettings()`
+returns that cached state without bus traffic. For fresh register values, call
+`readSnapshot()` with a `RegisterSnapshot`. The caller's snapshot changes only
+after both reads succeed.
 
-## API Overview
+## Using the driver
 
-Every fallible call returns `Status` (`code`, `detail`, and a static `msg`).
-`Status::ok()` is the only success test needed.
+Every fallible operation returns `Status` with an error code, numeric detail
+and a static message. Check `ok()` before using output arguments. For poll
+jobs, `inProgress()` means another poll is needed.
 
-| Area | Entry points |
+| Task | API |
 |---|---|
-| Lifecycle | `begin()`, `end()`, `isInitialized()` |
-| Wiper | `readWiper()`, `writeWiper()`, `incrementWiper()`, `decrementWiper()`, `readWiperFraction()`, `writeWiperFraction()` |
-| Terminals | `readTcon()`, `writeTcon()`, `setTerminalEnabled()`, `setTerminalMode()`, `setSoftwareShutdown()`, `readTerminalStatus()` |
-| Registers | `readRegister()`, `writeRegister()`, `readLastAddress()`, `readSnapshot()` |
-| Diagnostics | `probe()`, `recover()`, `resetI2cState()`, `restorePowerOnDefaults()` |
-| Health | `state()`, `isOnline()`, `lastError()`, `consecutiveFailures()`, `hardwareStateUncertain()` |
-| Snapshots | `getSettings()`, `getDeviceInfo()`, `getJobSnapshot()`, `siliconErrataInfo()` |
-| Poll jobs | `startSetWiperJob()`, `startReadSnapshotJob()`, `startSetTerminalJob()`, `startIncrementWiperJob()`, `startDecrementWiperJob()`, `startRecoverJob()`, `pollJob()` |
-| General Call | `generalCallWriteWiper()`, `generalCallWriteTcon()`, `generalCallIncrementWiper()`, `generalCallDecrementWiper()` |
-| Static helpers | `maxWiperCode()`, `defaultWiperCode()`, `codeFromFraction()`, `fractionFromCode()`, `nominalResistanceOhms()`, `stepResistanceOhms()`, `resistanceBToWOhms()`, `resistanceAToWOhms()`, `maxTerminalCurrentMilliAmps()`, `sanitizeTcon()`, `decodeTcon()` |
+| Set or read the wiper | `writeWiper()`, `readWiper()`, `writeWiperFraction()`, `readWiperFraction()` |
+| Step toward an endpoint | `incrementWiper()`, `decrementWiper()` |
+| Configure terminal connections | `setTerminalMode()`, `setTerminalEnabled()`, `setSoftwareShutdown()` |
+| Inspect register state | `readTerminalStatus()`, `readTcon()`, `readRegister()`, `readLastAddress()` |
+| Monitor health | `state()`, `lastError()`, `consecutiveFailures()`, `hardwareStateUncertain()` |
+| Bound work per call | `startReadSnapshotJob()` or another job starter, then `pollJob()` and `getJobSnapshot()` |
 
-The behavioral contract for these — threading, uncertainty, offline latching,
-job semantics — is specified in
-[API Contract](docs/MCP45HVX1_API_CONTRACT.md). Per-symbol documentation lives
-in the headers and in the generated Doxygen output.
+**Transport.** Supply both callbacks even for read-only use. Support
+receive-only reads with zero transmitted bytes and reject oversized transfers
+before sending any bytes. INC/DEC transactions can contain up to 64 commands.
+The default transaction timeout is 50 ms. The optional `nowMs` callback
+supplies health timestamps, which otherwise stay at zero. Keep callback
+contexts alive for every call that uses them. Serialize access to the driver
+and shared bus outside interrupt handlers.
 
-### Two things worth knowing up front
+**Startup.** `getConfig()` returns a reference to the instance's current
+configuration. Copy it by value to retain a snapshot. Calling
+`pot.begin(pot.getConfig())` repeats initialization, including any writes
+enabled by `writeInitialWiper` or `writeInitialTcon`. Both default to false.
 
-**Uncertain hardware state.** If a Wiper or TCON write reaches the bus and then
-fails ambiguously (timeout, bus error, data NACK), the driver cannot know
-whether the device applied it. It returns the original error, marks the
-affected cache unknown, and sets `hardwareStateUncertain()`. Only a successful
-readback clears it — `resetI2cState()` does not. A definite address NACK or a
-validation failure before bus access does not set it. The bundled adapters
-cannot prove an address NACK from an ambiguous framework result; they preserve
-uncertainty as described in the [transport contract](docs/MCP45HVX1_API_CONTRACT.md).
+**Failed transfers.** An ambiguous write failure sets
+`hardwareStateUncertain()`. Read back each affected register or call
+`recover()` before relying on its state. A failed addressed read can leave
+the selected register unknown. In that case `readLastAddress()` can return a
+byte, but cannot update either cache or verify a pending write.
 
-**Offline latch.** After `Config::offlineThreshold` consecutive tracked
-failures the driver latches OFFLINE and refuses bus-touching calls until
-`recover()` (or `startRecoverJob()`) reads Wiper and TCON successfully.
-`probe()` still works while OFFLINE and does not disturb health counters.
+**Recovery.** Five consecutive tracked failures trigger `OFFLINE` by default.
+Normal I2C operations then return `Err::OFFLINE`. `probe()` can still check
+for a response, and `resetI2cState()` can run the optional bus-reset callback.
+Neither clears the latch. Use `recover()` or complete a `startRecoverJob()`
+job to read both registers and return to `READY`.
 
-## Configuration
+See the [API contract](docs/MCP45HVX1_API_CONTRACT.md) for all status codes,
+job budgets, cache rules and limits of the nominal resistance calculations.
 
-| Field | Default | Description |
-|---|---:|---|
-| `i2cWrite`, `i2cWriteRead` | `nullptr` | Required transport callbacks |
-| `i2cUser` | `nullptr` | Context passed to the transport callbacks |
-| `busReset` / `controlUser` | `nullptr` | Optional board callback for the documented I2C software-reset sequence |
-| `nowMs` / `timeUser` | `nullptr` | Optional monotonic clock for health timestamps |
-| `i2cAddress` | `0x3C` | 7-bit address; `0x3C..0x3F` from the A1/A0 straps |
-| `i2cTimeoutMs` | `50` | Timeout handed to the transport callbacks |
-| `resolution` | `Bits8` | `Bits8` for MCP45HV51, `Bits7` for MCP45HV31 |
-| `resistance` | `R10K` | Nominal RAB option, used only for helper math |
-| `allowGeneralCall` | `false` | Opt-in for broadcast General Call helpers |
-| `writeInitialWiper` / `initialWiperCode` | `false` / `0x7F` | Optional output-changing startup wiper write |
-| `writeInitialTcon` / `initialTcon` | `false` / `0xFF` | Optional output-changing startup TCON write |
-| `requirePowerOnDefaults` | `false` | Require `begin()` readback to equal POR/BOR defaults |
-| `requireReadMsbZero` | `true` | Enforce the documented `0x00` first read byte |
-| `offlineThreshold` | `5` | Consecutive tracked failures before OFFLINE |
+## ESP32 diagnostic examples
 
-Callback pointers and user contexts are non-owning and must outlive the driver.
-The core does no locking and is not ISR-safe; serialize shared bus access
-externally.
+`examples/01_basic_bringup_cli` uses Arduino. `examples/espidf_basic` is a
+native ESP-IDF application. Both default to GPIO 8/9 at 400 kHz and MCP45HV51.
+Check the board wiring and bus speed. For MCP45HV31, select `variant hv31`
+or `res 7` and confirm with `state` before issuing writes. The examples
+cannot identify the fitted part automatically.
 
-## Device Notes
+Start with `help`, `cfg`, `state`, `read` or `selftest safe`. Use
+`help <command>` or `? <command>` for the safety classification, aliases,
+syntax and examples. Help lookup never performs the selected operation.
+`color off` disables ANSI output for log capture.
 
-Register map, command framing, addressing, TCON bit semantics, POR/BOR
-behavior, resistance equations, SHDN/WLAT interaction, and the DS80000649B
-errata gate are documented in [Device Reference](docs/DEVICE_REFERENCE.md).
-Two points change how application code should be written:
+**Direct writes require no arming step.** For example, `mode` reads the
+terminal mode, while `mode bw` changes it. Wiper writes, `defaults`,
+`raw write` and terminal changes can leave the output changed.
+`selftest output` and `stress_mix` attempt to restore and verify the original
+registers. Check the restore result and measure the output externally.
 
-- **Register readback proves register contents, not analog output.** A high
-  `WLAT`, an asserted `SHDN`, or external circuitry can hold or override the
-  terminals while writes are accepted and read back normally.
-- **Rev A1 silicon is not safe on a shared bus.** DS80000649B Issue 1 states
-  the part executes serial data that any *other* client acknowledged. The
-  documented workaround is a dedicated bus. This applies to all traffic, not
-  only to General Call.
+Both examples accept these `mode` presets and aliases.
 
-## Examples
-
-The bundled examples are ESP32 diagnostic bring-up tools, not production bus
-managers. Production firmware owns bus locking, reset policy, rails, SHDN/WLAT
-pins, and safe-load decisions.
-
-- **`examples/01_basic_bringup_cli`** — Arduino/PlatformIO serial CLI.
-- **`examples/espidf_basic`** — the same command contract as a native ESP-IDF
-  application. See [ESP-IDF Port](docs/IDF_PORT.md).
-
-Both start in a safe mode where every command is read-only or state-restoring.
-Commands that can move a live analog output print a warning first and must be
-requested explicitly: `selftest output`, `stress_mix [N]`, `raw write`, or
-`gc arm` followed by a `gc` command.
-
-Run `help` for the sectioned command list, or `help <command>` (`? <command>`)
-for a single entry with its aliases, safety classification, syntax, and
-examples. Alias lookup resolves to the canonical command, so `help health`,
-`help rreg`, and `? terminal` show the `drv`, `reg`, and `term` entries.
-Help lookup never performs the selected operation.
-
-Both CLIs accept the following spellings for `mode`; the help synopsis lists
-the canonical names. Calling `mode` without an argument reads the current
-mode; supplying a name applies that preset and can change the analog output.
-
-| Canonical mode | Accepted aliases |
+| Preset | Aliases |
 |---|---|
 | `pot` | `potentiometer` |
 | `bw` | `b-w`, `rheostat-bw`, `rheostat_bw` |
@@ -221,69 +167,41 @@ mode; supplying a name applies that preset and can change the analog output.
 | `float` | `wiper-floating`, `floating` |
 | `shutdown` | None |
 
-```text
-=== Register Snapshot ===
-  Wiper: 0x7F (127)
-  Position: 0.4980
-  R_BW: 4980.4 ohm
-  R_AW: 5019.6 ohm
-  TCON: 0xFF
-  Mode: pot
-  Shutdown: no
-  Terminals: A=yes W=yes B=yes
-```
+General Call is disabled by default in the library. Both examples enable
+the library feature and require `gc arm` before one broadcast command.
+Use an isolated bus for General Call tests. Follow the
+[hardware procedure](docs/MCP45HVX1_HARDWARE_VALIDATION.md) before
+running any output-changing test.
 
-Use `state` for a parseable one-line summary (including `uncertain=` and
-`dirty=`), `drv`/`health` for detailed health and the last uncertainty error,
-and `cfg`/`settings` for configuration and cache-known flags. `color off`
-disables ANSI output for log capture.
+## Building and testing
 
-`tools/run_hil_mcp45hvx1.py` drives either CLI over serial to capture
-attachable hardware-in-the-loop evidence; see
-[Hardware Validation](docs/MCP45HVX1_HARDWARE_VALIDATION.md).
-
-## Building And Testing
-
-ESP32 example builds are pinned to pioarduino `platform-espressif32` 55.03.311
-(Arduino-ESP32 3.3.11, ESP-IDF 5.5.5), which needs PlatformIO Core 6.1.19 or
-newer. The native ESP-IDF example is pinned separately to ESP-IDF 6.0.1.
+From a full checkout, run the validator and both documentation checks.
+CI uses Python 3.11, PlatformIO Core 6.1.19 and Doxygen 1.15.0.
 
 ```bash
-python tools/validate.py     # compiles the core, builds both ESP32 envs,
-                             # runs the native tests and every contract guard
-```
-
-On Windows, `tools/validate.py` and individual PlatformIO commands go through
-`.\scripts\pio.cmd`. Individual steps:
-
-```bash
-pio test -e native
-pio run -e esp32s3dev
-pio run -e esp32s2dev
+python tools/validate.py
+doxygen Doxyfile.api
 doxygen Doxyfile
-
-cd examples/espidf_basic && idf.py set-target esp32s3 && idf.py build
 ```
 
-## Packaging
+The validator runs contract, version, artifact and parser checks, host
+compiles and CLI tests, native tests and both Arduino builds. Check its
+output for skipped tools. For individual PlatformIO steps, use
+`pio test -e native`, `pio run -e esp32s3dev` or `pio run -e esp32s2dev`.
+On Windows use `.\scripts\pio.cmd` in place of `pio`.
 
-`library.json` and `idf_component.yml` define the export policy. Packages ship
-headers, source, examples, and the maintained Markdown docs. Datasheets, tests,
-repository tooling, CI metadata, and local build output are excluded to keep
-the install artifact focused.
+The Arduino example uses pioarduino `55.03.311` (Arduino-ESP32 3.3.11).
+CI builds the [native ESP-IDF example](docs/IDF_PORT.md) separately with
+ESP-IDF 6.0.1 for ESP32-S2 and ESP32-S3.
 
-## Documentation
+## Packaging and documentation
 
-- <a href="docs/README.md">Docs index</a>
-- [Retained branch review](docs/RETAINED_BRANCH_AUDIT.md) - audit/port disposition and remaining qualification work
-- [Device Reference](docs/DEVICE_REFERENCE.md) — device facts and driver assumptions
-- [API Contract](docs/MCP45HVX1_API_CONTRACT.md) — behavioral contract
-- [Hardware Validation](docs/MCP45HVX1_HARDWARE_VALIDATION.md) — HIL and evidence gates
-- [Release Checklist](docs/MCP45HVX1_RELEASE_CHECKLIST.md)
-- [ESP-IDF Port](docs/IDF_PORT.md)
-- [Datasheets and application notes](docs/reference-pdfs/)
+The PlatformIO archive includes both examples, `scripts/generate_version.py`
+and its inputs, including `Doxyfile`. The ESP-IDF manifest excludes the
+Arduino example, shared Arduino helpers and scripts. Both exclude tests,
+tools and reference PDFs. Follow the [release checklist](docs/MCP45HVX1_RELEASE_CHECKLIST.md)
+to inspect actual archive contents.
+
+- <a href="docs/README.md">Documentation index</a>
 - [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
-
-## License
-
-MIT License — see [LICENSE](LICENSE).
+- [MIT license](LICENSE)

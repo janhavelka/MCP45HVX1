@@ -24,6 +24,8 @@ Complete this header for each validation run:
 | Datasheet revision | Pending |
 | Errata revision reviewed | Pending |
 | I2C bus topology | isolated / shared |
+| A1/A0 straps and selected 7-bit address | Pending |
+| Measured VL, V+, V− relative to DGND | Pending |
 | SHDN wiring | tied / GPIO / external circuit |
 | WLAT wiring | tied / GPIO / external circuit |
 | Instruments | DMM, scope, logic analyzer, supply, load |
@@ -49,9 +51,10 @@ on an ESP32-S2 fixture driving an MCP45HV51 at `0x3C`:
 | 2026-06-29 | 1-hour soak | `PASS_SAFE_ONLY`; 23,056 soak commands, 0 failures |
 | 2026-08-05 | targeted run | `PASS_SAFE_ONLY`; 31 executed checks, 0 failures, final state READY |
 
-These runs exercised safe/read-only CLI paths only. They do not complete the
-output-changing, analog measurement, high-voltage, SHDN/WLAT, address strap,
-rail-cycle, fault-injection, or General Call gates below.
+Physical qualification remains open. These older safe-only runs do not
+qualify the current firmware or complete the output-changing, analog,
+high-voltage, SHDN/WLAT, address strap, rail-cycle, fault-injection or
+General Call checks below.
 
 Generated `hil_logs/` bundles are local, ignored artifacts. Attach the bundle
 for a run to the release record rather than committing it; a per-session
@@ -61,25 +64,35 @@ transcript is provenance for one fixture, not library documentation.
 
 `tools/run_hil_mcp45hvx1.py` drives the Arduino or ESP-IDF CLI over serial and
 writes an attachable evidence bundle. It is repository tooling and is excluded
-from package exports; use a full checkout to capture evidence.
+from package exports. Use a full checkout and install `pyserial` for live runs.
+Read the safety prerequisites below before opening the serial port.
 
 ```bash
+python tools/run_hil_mcp45hvx1.py --dry-run --address 0x3C
 python tools/run_hil_mcp45hvx1.py --port COM15 --baud 115200 --address 0x3C
-python tools/run_hil_mcp45hvx1.py --port COM15 --baud 115200 --address 0x3C     --include-output-change --operator-prompts
-python tools/run_hil_mcp45hvx1.py --port COM15 --baud 115200 --address 0x3C     --include-general-call --confirm-isolated-bus --operator-prompts
+python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-output-change --operator-prompts
+python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-general-call --confirm-isolated-bus --operator-prompts
 ```
 
-The default sequence is safe/read-only and matches the checklist below. Every
-output-changing group requires an explicit flag plus `--operator-prompts`, so
-the operator confirms a safe load and measurement setup first:
+`--dry-run` writes a plan without opening the port. A zero exit code and
+`UNKNOWN` verdict provide no hardware evidence. The default live sequence
+scans the bus and exercises the safe checks below without requesting output
+changes. Additional groups require explicit flags and `--operator-prompts`.
 
-- `--include-output-change` captures the Wiper/TCON baseline, writes bounded
-  values, reads back, restores the baseline, and reports
-  `FAIL_RESTORE_UNCERTAIN` if the restore cannot be verified.
-- `--include-shdn` and `--include-wlat` require operator prompts, because
-  physical pin behavior must be observed independently of register readback.
-- `--include-general-call` additionally requires `--confirm-isolated-bus`. The
-  runner records the DS80000649B isolation warning in the evidence.
+- `--include-output-change` captures Wiper/TCON, tests endpoint codes and
+  requests measurements. Add `--include-wiper-ramp` or `--include-tcon-toggle`
+  to this group for additional points or terminal modes.
+- `--include-shdn` and `--include-wlat` prompt for manual pin changes,
+  observations and register readbacks. They do not drive the pins.
+- `--include-general-call` exercises one broadcast increment and requires
+  `--confirm-isolated-bus`. See the General Call gate below.
+
+After output or broadcast tests the runner attempts to restore Wiper then
+TCON at the selected address and compares both readbacks to baseline.
+A failed comparison sets `FAIL_RESTORE_UNCERTAIN`. An interruption or serial
+exception can bypass restoration. If either confirming readback is missing,
+treat the output as uncertain regardless of the summary, isolate the load
+and verify the device manually.
 
 Each run writes `hil_logs/mcp45hvx1_<timestamp>/` containing `raw_serial.txt`,
 `commands.txt`, `summary.json`, `report.md`, and `operator_notes.md`. That
@@ -92,7 +105,14 @@ the resulting bundle is attached to a release or validation record.
 
 ## Safety Prerequisites
 
-- Validate at low voltage before any high-voltage rail or final-load test.
+- Review the errata before even a bus scan. Use a dedicated bus for affected
+  or unidentified parts. Another client's traffic can be accepted as commands.
+- Match the firmware's startup variant to the physical part and confirm the
+  reported variant after any reset, including a reset on serial port open.
+  Both examples default to MCP45HV51. `--address` selects only the address.
+  Neither the driver nor the runner detects the silicon variant.
+- Validate at the low end of the [specified operating range](DEVICE_REFERENCE.md#electrical-limits)
+  before any high-voltage rail or final-load test.
 - Use a current-limited supply and a safe load for output-changing tests.
 - Verify P0A/P0W/P0B voltage and current limits externally; the driver cannot
   enforce analog rail or terminal-current safety.
@@ -114,7 +134,7 @@ reusable per-fixture checklist; completed run summaries are indexed above.
 | HIL safe runner | `python tools/run_hil_mcp45hvx1.py --port <port> --baud 115200 --address <addr>` | Pending |
 | `version`, `color off`, `help` | Firmware/library version and color-disabled transcript | Pending |
 | `scan`, `addr`, optional address selection | Bus scan and active address recorded | Pending |
-| `probe` | Raw Wiper read result and status; no health/cache mutation claim | Pending |
+| `probe` | Presence status from raw Wiper read. Selection can change without updating register caches or health. | Pending |
 | `help wiper`, `? health`, `help gc` | Detailed help shows aliases, safety class, syntax, examples | Pending |
 | `cfg`, `settings`, `state`, `drv`, `health` | Address, variant, cache-known flags, uncertainty, and last status visible | Pending |
 | `info`, `errata` | Device info and DS80000649B errata summary recorded | Pending |
@@ -217,20 +237,21 @@ readback must be recorded separately from physical output observations.
 | `--include-wlat --operator-prompts` | WLAT wiring, hold/release observations, readback logs | Pending |
 | SHDN asserted low | Registers read back but physical terminals remain hardware-shutdown overridden | Pending |
 | SHDN released high | Physical output follows register/TCON state when external circuitry permits | Pending |
-| WLAT asserted | Wiper register changes but physical wiper output is held | Pending |
-| WLAT released | Physical output updates from volatile Wiper register | Pending |
+| WLAT high | A separately authorized Wiper change updates the register while the physical wiper is held | Pending |
+| WLAT low | Physical output tracks the new Wiper code. Restore and verify baseline. | Pending |
 | External override | Readback-vs-physical-output caveat documented for board design | Pending |
 
 ## General Call Gate
 
-Output-changing General Call commands require an isolated MCP45HVX1 bus unless
-a documented shared-bus risk acceptance is approved.
+Use an isolated bus with a single DUT and a safe load for HIL. A broadcast
+can affect every responder, but the runner restores only the selected DUT.
+Invoke it with `--include-general-call --confirm-isolated-bus --operator-prompts`
+and confirm `ISOLATED_SAFE` only after verifying the fixture. Record the
+DS80000649B warning and isolation decision with the run.
 
-The HIL runner must be invoked with `--include-general-call`,
-`--confirm-isolated-bus`, and `--operator-prompts` before any General Call
-command is sent. The operator must confirm the isolated bus and safe-load setup.
-The errata warning must appear in `raw_serial.txt`, `summary.json`, and
-`report.md`.
+The runner sends `gc arm` followed by `gc inc`. The other rows require
+separate manual tests. Arm each broadcast individually, measure the output
+and restore and verify the baseline after each test.
 
 | Command | ACK/NACK | Readback verified | Analog measured | Isolation/risk decision |
 |---|---|---|---|---|
@@ -280,5 +301,7 @@ Reviewer/signoff:
 Notes/risk acceptance:
 ```
 
-Allowed HIL verdicts are `PASS_SAFE_ONLY`, `PASS_WITH_OUTPUT_CHANGE`, `FAIL`,
-`FAIL_RESTORE_UNCERTAIN`, `OPERATOR_REVIEW_REQUIRED`, and `SKIPPED_UNSAFE`.
+Runner verdicts are `PASS_SAFE_ONLY`, `PASS_WITH_OUTPUT_CHANGE`, `FAIL`,
+`FAIL_RESTORE_UNCERTAIN`, `OPERATOR_REVIEW_REQUIRED`, `SKIPPED_UNSAFE` and
+`UNKNOWN`. Review the individual checks, measurements and missing evidence
+before accepting any result.
