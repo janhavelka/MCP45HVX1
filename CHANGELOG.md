@@ -77,6 +77,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   and reports the current `verbose` setting when queried.
 - Contract checks handle comments and literals correctly. The hardware
   test runner recognizes detailed help and ambiguous transport errors.
+- The HIL runner recognizes both CLI variant formats, skips writes when
+  resolution is missing or inconsistent, and reports interrupted restores
+  as uncertain. Dry runs use the live safe sequence without counting
+  planned commands as sent.
 - The PlatformIO archive includes the `Doxyfile` required by the version
   generator. The generator handles quoted and unquoted manifest versions,
   preserves the trailing newline and leaves files untouched on import.

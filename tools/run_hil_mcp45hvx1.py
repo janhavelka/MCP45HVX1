@@ -30,37 +30,6 @@ UNKNOWN = "UNKNOWN"
 NOT_APPLICABLE = "NOT_APPLICABLE"
 
 
-SAFE_COMMAND_PLAN = [
-    "version",
-    "color off",
-    "help",
-    "help wiper",
-    "? health",
-    "help gc",
-    "scan",
-    "addr",
-    "probe",
-    "cfg",
-    "settings",
-    "state",
-    "drv",
-    "health",
-    "info",
-    "errata",
-    "readwiper",
-    "readtcon",
-    "read",
-    "reg 0x00",
-    "reg 0x04",
-    "last",
-    "dump",
-    "selftest safe",
-    "stress {stress_count}",
-    "recover",
-    "state",
-    "drv",
-]
-
 BENCHMARK_COMMANDS = ("readwiper", "readtcon", "dump", "read", "probe")
 SOAK_COMMANDS = ("readwiper", "readtcon", "dump", "state", "drv", "probe", "recover", "stress 5")
 
@@ -184,28 +153,22 @@ class SerialCli:
         deadline = time.monotonic() + (timeout if timeout is not None else self._timeout)
         last_rx = time.monotonic()
         quiet_s = self._idle_timeout if quiet_s <= 0 else quiet_s
-        chunks: list[bytes] = []
-        total_bytes = 0
+        output = bytearray()
         while time.monotonic() < deadline:
             data = self._serial.read(4096)
             if data:
-                remaining = MAX_COMMAND_OUTPUT_BYTES - total_bytes
-                if remaining <= 0:
-                    chunks.append(OUTPUT_TRUNCATED_MARKER.encode("utf-8"))
-                    break
+                remaining = MAX_COMMAND_OUTPUT_BYTES - len(output)
                 if len(data) > remaining:
-                    chunks.append(data[:remaining])
-                    chunks.append(OUTPUT_TRUNCATED_MARKER.encode("utf-8"))
+                    output.extend(data[:remaining])
+                    output.extend(OUTPUT_TRUNCATED_MARKER.encode("utf-8"))
                     break
-                chunks.append(data)
-                total_bytes += len(data)
+                output.extend(data)
                 last_rx = time.monotonic()
-                decoded = b"".join(chunks).decode("utf-8", errors="replace")
-                if decoded.endswith("> ") or decoded.endswith("\n> "):
+                if output.endswith(b"> "):
                     break
             elif time.monotonic() - last_rx >= quiet_s:
                 break
-        return b"".join(chunks).decode("utf-8", errors="replace")
+        return output.decode("utf-8", errors="replace")
 
     def command(self, command: str, timeout: float | None = None) -> str:
         try:
@@ -271,10 +234,12 @@ def parse_hex_field(text: str, name: str) -> int | None:
 
 
 def parse_resolution(text: str) -> int | None:
-    matches = re.findall(r"\bresolution\s*=\s*(7|8)(?:-bit)?\b", strip_ansi(text), re.IGNORECASE)
-    if matches:
-        return int(matches[-1])
-    return None
+    # Arduino reports the variant, ESP-IDF also reports the bit count.
+    state = strip_ansi(text)
+    bits = {int(n) for n in re.findall(r"\bresolution\s*=\s*([78])(?:-bit)?\b", state, re.I)}
+    for model in re.findall(r"\bvariant\s*=\s*(?:MCP45)?HV(31|51)\b", state, re.I):
+        bits.add(7 if model == "31" else 8)
+    return bits.pop() if len(bits) == 1 else None
 
 
 def parse_state_value(text: str, name: str) -> str | None:
@@ -320,7 +285,7 @@ class HilRun:
         self.final_state: dict[str, Any] = {}
         self.benchmarks: dict[str, dict[str, Any]] = {}
         self.soak_summary: dict[str, Any] = {}
-        self.restore_uncertain = False
+        self.restore_verified: bool | None = None
         self.operator_review_required = False
 
     def note(self, text: str) -> None:
@@ -333,17 +298,24 @@ class HilRun:
         clean_group = re.sub(r"[^A-Za-z0-9]+", "-", group).strip("-").upper() or "STEP"
         return f"{clean_group}-{len(self.commands) + 1:03d}"
 
-    def run_command(self, cli: SerialCli, command: str, group: str, output_changing: bool = False,
+    def run_command(self, cli: SerialCli | None, command: str, group: str, output_changing: bool = False,
                     timeout: float | None = None, required_flags: str = "-",
                     feature_area: str = "CLI", expected: str = "No CLI error tokens",
                     expected_tokens: tuple[str, ...] = (), notes: str = "",
                     expect_cli_failure: bool = False) -> CommandResult:
+        if cli is None:
+            return self.record_not_run("dry-run-plan", command, feature_area, "dry-run plan only",
+                                       classification=UNKNOWN)
         seq = len(self.commands) + 1
         started = utc_now()
         t0 = time.monotonic()
         self.raw_parts.append(f"{started} TX {command}\n")
         if getattr(self.args, "command_pacing_s", 0.0) > 0:
             time.sleep(self.args.command_pacing_s)
+        if output_changing:
+            # An interrupted transfer may already have changed the device.
+            self.restore_verified = False
+            self.final_state.clear()
         output = cli.command(command, timeout=timeout)
         duration = time.monotonic() - t0
         ended = utc_now()
@@ -377,11 +349,15 @@ class HilRun:
             notes=notes or "-",
         )
         self.commands.append(result)
+        if command == "state":
+            self.final_state["state"] = stored_output
+        elif command in {"drv", "health"}:
+            self.final_state["health"] = stored_output
         return result
 
     def record_not_run(self, group: str, command: str, feature_area: str, reason: str,
                        output_changing: bool = False, required_flags: str = "-",
-                       classification: str = NOT_RUN, affect_verdict: bool = False) -> None:
+                       classification: str = NOT_RUN) -> CommandResult:
         now = utc_now()
         seq = len(self.commands) + 1
         self.commands.append(CommandResult(
@@ -402,17 +378,15 @@ class HilRun:
             notes=reason,
             skipped=True,
         ))
-        item = f"{command}: {reason}"
-        if affect_verdict:
-            self.skipped.append(item)
-        else:
-            self.limitations.append(item)
+        if classification != UNKNOWN:
+            self.limitations.append(f"{command}: {reason}")
+        return self.commands[-1]
 
-    def safe_sequence(self, cli: SerialCli) -> None:
-        if getattr(self.args, "boot_settle_s", 0.0) > 0:
-            time.sleep(self.args.boot_settle_s)
-        boot = cli.read_until_quiet(timeout=max(self.args.timeout, 2.0), quiet_s=0.5)
-        if boot:
+    def safe_sequence(self, cli: SerialCli | None) -> None:
+        if cli is not None:
+            if getattr(self.args, "boot_settle_s", 0.0) > 0:
+                time.sleep(self.args.boot_settle_s)
+            boot = cli.read_until_quiet(timeout=max(self.args.timeout, 2.0), quiet_s=0.5)
             for line in sanitize_output(boot, self.args.no_color).splitlines():
                 self.raw_parts.append(f"{utc_now()} RX_BOOT {line}\n")
         self.run_command(cli, "version", "safe", feature_area="Connectivity",
@@ -481,15 +455,11 @@ class HilRun:
         if wiper_value is None or tcon_value is None:
             self.skipped.append("output-changing group skipped because Wiper/TCON baseline could not be parsed")
             return False
-        self.baseline = {"wiper": wiper_value, "tcon": tcon_value}
-        if resolution is not None:
-            self.baseline["resolution"] = resolution
+        if resolution is None or wiper_value >= (1 << resolution):
+            self.skipped.append("output-changing group skipped because the resolution is missing or inconsistent")
+            return False
+        self.baseline = {"wiper": wiper_value, "tcon": tcon_value, "resolution": resolution}
         return True
-
-    def active_max_code(self) -> int:
-        if self.baseline.get("resolution") == 7:
-            return 0x7F
-        return 0xFF
 
     def output_change_sequence(self, cli: SerialCli) -> None:
         if self.args.operator_prompts:
@@ -502,11 +472,11 @@ class HilRun:
         if not self.capture_baseline(cli):
             return
 
-        max_code = self.active_max_code()
+        max_code = (1 << self.baseline["resolution"]) - 1
         if self.args.include_wiper_ramp:
-            values = sorted(set([0, max_code // 4, max_code // 2, (3 * max_code) // 4, max_code]))
+            values = [0, max_code // 4, max_code // 2, (3 * max_code) // 4, max_code]
         else:
-            values = sorted(set([0, max_code]))
+            values = [0, max_code]
         for value in values:
             self.run_command(cli, f"wiper {format_hex(value)}", "output-change", True)
             self.run_command(cli, "readwiper", "output-change-verify")
@@ -533,7 +503,7 @@ class HilRun:
 
     def restore_baseline(self, cli: SerialCli, group: str) -> None:
         if "wiper" not in self.baseline or "tcon" not in self.baseline:
-            self.restore_uncertain = True
+            self.restore_verified = False
             self.skipped.append("restore could not run because baseline was incomplete")
             return
         self.run_command(cli, f"wiper {format_hex(self.baseline['wiper'])}", group, True)
@@ -543,12 +513,17 @@ class HilRun:
         final_wiper = parse_hex_field(wiper.output, "wiper")
         final_tcon = parse_hex_field(tcon.output, "tcon")
         self.final_state.update({"wiper": final_wiper, "tcon": final_tcon})
-        if final_wiper != self.baseline["wiper"] or final_tcon != self.baseline["tcon"]:
-            self.restore_uncertain = True
-        self.run_command(cli, "state", group)
+        state = self.run_command(cli, "state", group)
         self.run_command(cli, "drv", group)
+        self.restore_verified = (
+            not wiper.failed and not tcon.failed and not state.failed and not self.final_state_is_bad()
+            and final_wiper == self.baseline["wiper"] and final_tcon == self.baseline["tcon"]
+        )
 
     def general_call_sequence(self, cli: SerialCli) -> None:
+        if self.restore_verified is False:
+            self.skipped.append("General Call skipped because the previous restore was not verified")
+            return
         warning = (
             "General Call is broadcast and output-changing. DS80000649B errata review, "
             "isolated-bus evidence, or documented shared-bus risk acceptance is required."
@@ -605,14 +580,7 @@ class HilRun:
             self.operator_review_required = True
 
     def dry_run_sequence(self) -> None:
-        stress_count = getattr(self.args, "stress_count", 100)
-        for command in SAFE_COMMAND_PLAN:
-            cmd = command.format(stress_count=stress_count)
-            self.record_not_run("dry-run-plan", cmd, "Dry run", "dry-run plan only",
-                                classification=UNKNOWN)
-        if self.args.address is not None:
-            self.record_not_run("dry-run-plan", address_command(self.args.address),
-                                "Dry run", "dry-run plan only", classification=UNKNOWN)
+        self.safe_sequence(None)
         self.record_static_limitations()
 
     def benchmark_sequence(self, cli: SerialCli) -> None:
@@ -716,20 +684,27 @@ class HilRun:
         self.run_command(cli, "drv", "soak-final", feature_area="Safe-only soak")
 
     def record_static_limitations(self) -> None:
-        self.record_not_run("not-run", "output-changing matrix", "Output-changing",
-                            "requires explicit safe load and --include-output-change",
-                            output_changing=True,
-                            required_flags="--include-output-change --operator-prompts")
-        self.record_not_run("not-run", "General Call matrix", "General Call",
-                            "requires isolated bus confirmation and operator prompts",
-                            output_changing=True,
-                            required_flags="--include-general-call --confirm-isolated-bus --operator-prompts")
-        self.record_not_run("not-run", "SHDN physical behavior", "SHDN",
-                            "requires controlled SHDN wiring and external physical observation",
-                            required_flags="--include-shdn --operator-prompts")
-        self.record_not_run("not-run", "WLAT physical behavior", "WLAT",
-                            "requires controlled WLAT wiring and external physical observation",
-                            required_flags="--include-wlat --operator-prompts")
+        # Record only the gaps left by this run, even when optional groups ran.
+        executed = {(r.group, r.command) for r in self.commands if not r.skipped}
+        maximum = "0x7F" if self.baseline.get("resolution") == 7 else "0xFF"
+        if not {("output-change", "wiper 0x00"), ("output-change", f"wiper {maximum}")} <= executed:
+            self.record_not_run("not-run", "Wiper endpoints", "Output-changing",
+                                "requires a safe load and operator confirmation",
+                                output_changing=True,
+                                required_flags="--include-output-change --operator-prompts")
+        if ("general-call", "gc inc") not in executed:
+            self.record_not_run("not-run", "General Call increment", "General Call",
+                                "requires an isolated bus and operator confirmation",
+                                output_changing=True,
+                                required_flags="--include-general-call --confirm-isolated-bus --operator-prompts")
+        for pin in ("SHDN", "WLAT"):
+            if (f"{pin.lower()}-release", "readtcon") not in executed:
+                self.record_not_run("not-run", f"{pin} hold/release", pin,
+                                    f"requires controlled {pin} wiring and physical observation",
+                                    required_flags=f"--include-{pin.lower()} --operator-prompts")
+        self.record_not_run("not-run", "Remaining output and General Call checks", "Output-changing",
+                            "see the hardware guide for manual tests including broadcast writes and decrement",
+                            output_changing=True)
         self.record_not_run("not-run", "I2C fault injection", "Fault injection",
                             "no safe fault-injection fixture was declared")
         self.record_not_run("not-run", "address strap matrix", "Address straps",
@@ -741,17 +716,11 @@ class HilRun:
         self.record_not_run("not-applicable", "unique silicon identity register",
                             "Identity", "MCP45HVX1 exposes no unique chip ID in this driver",
                             classification=NOT_APPLICABLE)
-        self.record_not_run("not-applicable", "ADC conversion modes",
-                            "Modes/timing", "digital potentiometer has no ADC conversion modes",
-                            classification=NOT_APPLICABLE)
-        self.record_not_run("not-applicable", "thresholds/alerts/FIFO/accumulators",
-                            "Diagnostics", "not exposed by MCP45HVX1 volatile register model",
-                            classification=NOT_APPLICABLE)
 
     def verdict(self) -> str:
         final_bad = self.final_state_is_bad()
         actual_results = [result for result in self.commands if result.classification in {"PASS", FAIL}]
-        if self.restore_uncertain:
+        if self.restore_verified is False:
             return FAIL_RESTORE_UNCERTAIN
         if final_bad and any(result.output_changing for result in actual_results):
             return FAIL_RESTORE_UNCERTAIN
@@ -768,10 +737,8 @@ class HilRun:
         if self.skipped and any(any(token in item for token in unsafe_skip_tokens)
                                 for item in self.skipped):
             return SKIPPED_UNSAFE
-        if not self.commands or not actual_results:
+        if not actual_results:
             return UNKNOWN
-        if not self.commands:
-            return FAIL
         if any(result.failed for result in self.commands):
             return FAIL
         if final_bad:
@@ -784,7 +751,7 @@ class HilRun:
         return PASS_SAFE_ONLY
 
     def final_state_is_bad(self) -> bool:
-        state_output = next((r.output for r in reversed(self.commands) if r.command == "state"), "")
+        state_output = self.final_state.get("state", "")
         if not state_output:
             return False
         text = strip_ansi(state_output)
@@ -801,13 +768,13 @@ class HilRun:
 
     def verdict_reasons(self) -> list[str]:
         reasons: list[str] = []
-        if self.restore_uncertain:
+        if self.restore_verified is False:
             reasons.append("baseline restore was not verified after output-changing commands")
         if self.final_state_is_bad():
             reasons.append("final state is offline, uncertain, or dirty")
         if self.runner_errors:
             reasons.extend(self.runner_errors)
-        if not self.commands:
+        if not any(result.classification in {"PASS", FAIL} for result in self.commands):
             reasons.append("no CLI commands were captured")
         for result in self.commands:
             if result.failed:
@@ -816,7 +783,7 @@ class HilRun:
         if self.operator_review_required:
             reasons.append("operator review is required for measurements or physical pin observations")
         if not reasons:
-            reasons.append("safe sequence completed without detected command failures")
+            reasons.append("executed checks completed without detected command failures")
         return reasons
 
     def repo_info(self) -> dict[str, Any]:
@@ -839,15 +806,12 @@ class HilRun:
     def group_summary(self) -> dict[str, dict[str, int]]:
         groups: dict[str, dict[str, int]] = {}
         for result in self.commands:
+            if result.skipped:
+                continue
             entry = groups.setdefault(result.group, {"sent": 0, "failed": 0, "output_changing": 0})
             entry["sent"] += 1
-            entry["failed"] += 1 if result.failed else 0
-            entry["output_changing"] += (
-                1 if result.output_changing and result.classification in {"PASS", FAIL} else 0
-            )
-        for item in self.skipped:
-            entry = groups.setdefault("skipped", {"sent": 0, "failed": 0, "output_changing": 0})
-            entry["failed"] += 1 if "runner error" in item else 0
+            entry["failed"] += int(result.failed)
+            entry["output_changing"] += int(result.output_changing)
         return groups
 
     def result_counts(self) -> dict[str, int]:
@@ -869,11 +833,7 @@ class HilRun:
         (self.output_dir / "raw_serial.txt").write_text(raw_serial, encoding="utf-8")
         (self.output_dir / "commands.txt").write_text(self.commands_text(), encoding="utf-8")
         (self.output_dir / "operator_notes.md").write_text(self.operator_notes_text(), encoding="utf-8")
-        final_state_text = next((r.output for r in reversed(self.commands) if r.command == "state"), "")
-        final_health_text = next((r.output for r in reversed(self.commands) if r.command in {"drv", "health"}), "")
-        actual_output_change = any(
-            r.output_changing and r.classification in {"PASS", FAIL} for r in self.commands
-        )
+        restore_verified = False if verdict == FAIL_RESTORE_UNCERTAIN else self.restore_verified
         summary = {
             "schema_version": "mcp45hvx1-hil-evidence-v1",
             "generated_at_utc": utc_now(),
@@ -951,13 +911,13 @@ class HilRun:
             "final": {
                 "wiper": self.final_state.get("wiper"),
                 "tcon": self.final_state.get("tcon"),
-                "state": final_state_text,
-                "health": final_health_text,
+                "state": self.final_state.get("state", ""),
+                "health": self.final_state.get("health", ""),
             },
             "restore": {
-                "required": actual_output_change,
-                "verified": None if not actual_output_change else not self.restore_uncertain,
-                "reason": "restore uncertain" if self.restore_uncertain else "",
+                "required": self.restore_verified is not None,
+                "verified": restore_verified,
+                "reason": "restore uncertain" if restore_verified is False else "",
             },
             "measurements": self.operator_notes,
             "benchmarks": self.benchmarks,
@@ -1056,12 +1016,14 @@ class HilRun:
             "",
             f"- Fixture notes: {summary['hardware']['fixture_notes'] or 'not recorded'}",
             f"- Safety assumptions: {summary['hardware']['safety_assumptions'] or 'safe/read-only HIL only unless operator-gated flags were used'}",
-            "- Detected identity/address comes from CLI scan/probe/config output; MCP45HVX1 has no unique ID register exposed by this driver.",
+            "- The CLI reports a configured variant and address. The driver cannot identify the fitted part.",
+            "- DS80000649B Issue 1 applies to ordinary bus traffic too. Isolate affected or unknown silicon.",
             "- Analog, high-voltage, SHDN, WLAT, and General Call safety require external evidence and are not inferred from register readback.",
             "",
             "## Scope",
             "",
-            "- Safe/read-only sequence always runs first.",
+            ("- Dry run only. No commands were sent." if summary["options"]["dry_run"]
+             else "- The live sequence starts with safe checks."),
             f"- Output-changing group requested: `{summary['include_output_change']}`.",
             f"- General Call requested: `{summary['include_general_call']}`.",
             f"- SHDN check requested: `{summary['include_shdn']}`.",
@@ -1174,13 +1136,10 @@ class HilRun:
             lines.append("- Soak mode was not requested in this run.")
         lines.extend([
             "",
-            "## Failures And Anomalies",
+            "## Verdict Reasons",
             "",
         ])
-        if summary["verdict_reasons"]:
-            lines.extend(f"- {reason}" for reason in summary["verdict_reasons"])
-        else:
-            lines.append("- None recorded by runner classification.")
+        lines.extend(f"- {reason}" for reason in summary["verdict_reasons"])
         lines.extend([
             "",
             "## Limitations And Not Run",
@@ -1190,35 +1149,12 @@ class HilRun:
             lines.extend(f"- {item}" for item in summary["limitations"])
         else:
             lines.append("- None recorded.")
-        if summary["skipped"]:
-            lines.extend(["", "Unsafe/requested skips:"])
-            lines.extend(f"- {item}" for item in summary["skipped"])
-        lines.extend([
-            "",
-            "## Proposed Fixes And Audit Notes",
-            "",
-            "- Review any FAIL rows against `raw_serial.txt` before making hardware claims.",
-            "- Staged poll-job HIL remains a CLI coverage gap unless a read-only job command is added.",
-            "- Physical analog movement, terminal current, high-voltage behavior, SHDN/WLAT overrides, and General Call safety require external measurements.",
-            "",
-            "## Fixes Implemented During Run",
-            "",
-            "- This runner report captures HIL evidence only; source changes are recorded in version control.",
-            "",
-            "## Final Verification",
-            "",
-            "- Final state and health commands are included in the detailed steps when the serial session reached them.",
-            "- Repository build and test results are recorded separately from this HIL evidence bundle.",
-            "",
-            "## Claims Supported",
-            "",
-            f"- Safe-only HIL evidence: `{summary['verdict'] in {PASS_SAFE_ONLY, PASS_WITH_OUTPUT_CHANGE, OPERATOR_REVIEW_REQUIRED}}`.",
-            f"- Output-changing HIL evidence: `{summary['verdict'] == PASS_WITH_OUTPUT_CHANGE}`.",
-            f"- General Call isolated-bus command evidence: `{summary['include_general_call'] and summary['confirm_isolated_bus'] and summary['verdict'] == PASS_WITH_OUTPUT_CHANGE}`.",
-            "- General Call analog/safety evidence: `false` unless operator notes attach external measurements and release-checklist signoff.",
-            "- High-voltage evidence: `false` unless operator notes attach external measurements.",
-            "",
-        ])
+        if summary["restore"]["required"]:
+            lines.extend(["", "## Register Restoration", ""])
+            if summary["restore"]["verified"]:
+                lines.append("Wiper and TCON readbacks matched the baseline.")
+            else:
+                lines.append("Restore unverified. Treat the output as uncertain and check the device manually.")
         return "\n".join(lines)
 
 

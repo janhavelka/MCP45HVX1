@@ -74,7 +74,7 @@ python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-output-c
 python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-general-call --confirm-isolated-bus --operator-prompts
 ```
 
-`--dry-run` writes a plan without opening the port. A zero exit code and
+`--dry-run` lists the safe sequence without opening the port. A zero exit code and
 `UNKNOWN` verdict provide no hardware evidence. The default live sequence
 scans the bus and exercises the safe checks below without requesting output
 changes. Additional groups require explicit flags and `--operator-prompts`.
@@ -89,8 +89,9 @@ changes. Additional groups require explicit flags and `--operator-prompts`.
 
 After output or broadcast tests the runner attempts to restore Wiper then
 TCON at the selected address and compares both readbacks to baseline.
-A failed comparison sets `FAIL_RESTORE_UNCERTAIN`. An interruption or serial
-exception can bypass restoration. If either confirming readback is missing,
+A failed comparison, failed readback or interrupted output sequence leaves
+restoration unverified. An interruption or serial exception can bypass
+restoration entirely. If either confirming readback is missing,
 treat the output as uncertain regardless of the summary, isolate the load
 and verify the device manually.
 
@@ -110,7 +111,8 @@ the resulting bundle is attached to a release or validation record.
 - Match the firmware's startup variant to the physical part and confirm the
   reported variant after any reset, including a reset on serial port open.
   Both examples default to MCP45HV51. `--address` selects only the address.
-  Neither the driver nor the runner detects the silicon variant.
+  The runner skips writes if it cannot establish a consistent configured
+  resolution. Neither the driver nor the runner detects the silicon variant.
 - Validate at the low end of the [specified operating range](DEVICE_REFERENCE.md#electrical-limits)
   before any high-voltage rail or final-load test.
 - Use a current-limited supply and a safe load for output-changing tests.

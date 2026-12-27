@@ -10,6 +10,7 @@ import unittest
 from contextlib import redirect_stderr
 from argparse import Namespace
 from pathlib import Path
+from unittest.mock import patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -248,16 +249,23 @@ class HilParserTests(unittest.TestCase):
 
     def test_dry_run_writes_unknown_plan_and_limitations(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
-            args = make_args(tmp, port=None, dry_run=True)
+            args = make_args(tmp, port=None, dry_run=True, address=0x3D, stress_count=12)
             run = hil.HilRun(args)
 
             run.dry_run_sequence()
             run.write_outputs(args)
+            live = hil.HilRun(make_args(tmp, address=0x3D, stress_count=12))
+            cli = FakeCli()
+            live.safe_sequence(cli)
+            self.assertEqual(cli.commands, [r.command for r in run.commands if r.classification == hil.UNKNOWN])
 
             summary = json.loads((run.output_dir / "summary.json").read_text(encoding="utf-8"))
             report = (run.output_dir / "report.md").read_text(encoding="utf-8")
 
         self.assertEqual(hil.UNKNOWN, summary["verdict"])
+        self.assertEqual({}, summary["groups"])
+        self.assertIsNone(summary["restore"]["verified"])
+        self.assertIn("No commands were sent", report)
         self.assertGreater(summary["result_counts"][hil.UNKNOWN], 0)
         self.assertGreater(summary["result_counts"][hil.NOT_RUN], 0)
         self.assertIn("Detailed Steps", report)
@@ -397,6 +405,94 @@ class HilParserTests(unittest.TestCase):
         self.assertNotIn("wiper 0x00", cli.commands)
         self.assertTrue(any("baseline commands failed" in item for item in run.skipped))
         self.assertEqual(hil.SKIPPED_UNSAFE, run.verdict())
+
+    def test_output_endpoints_follow_configured_cli_variant(self) -> None:
+        for state, maximum in (("MCP45HVX1 state: READY variant=HV31", "0x7F"),
+                               ("state=READY variant=MCP45HV51 resolution=8", "0xFF")):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                args = make_args(tmp, include_output_change=True, operator_prompts=True)
+                run = hil.HilRun(args)
+                cli = FakeCli({"state": state, "readwiper": "Wiper: 0x3F (63)"})
+                with patch.object(hil, "prompt_line", return_value="YES"):
+                    run.output_change_sequence(cli)
+                run.record_static_limitations()
+                self.assertEqual(["wiper 0x00", f"wiper {maximum}", "wiper 0x3F"],
+                                 [cmd for cmd in cli.commands if cmd.startswith("wiper ")])
+                self.assertTrue(run.restore_verified)
+                self.assertEqual(hil.PASS_WITH_OUTPUT_CHANGE, run.verdict())
+                self.assertFalse(any("Wiper endpoints" in item for item in run.limitations))
+
+    def test_missing_or_conflicting_resolution_blocks_writes(self) -> None:
+        for state in ("state=READY", "variant=HV31 resolution=8"):
+            with self.subTest(state=state), tempfile.TemporaryDirectory() as tmp:
+                args = make_args(tmp, include_output_change=True, operator_prompts=True)
+                run = hil.HilRun(args)
+                cli = FakeCli({"state": state})
+                with patch.object(hil, "prompt_line", return_value="YES"):
+                    run.output_change_sequence(cli)
+                self.assertEqual(["readwiper", "readtcon", "state"], cli.commands)
+                self.assertEqual(hil.SKIPPED_UNSAFE, run.verdict())
+
+    def test_interrupted_output_group_cannot_claim_verified_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = make_args(tmp, include_output_change=True, operator_prompts=True)
+            run = hil.HilRun(args)
+            cli = FakeCli({"state": "variant=HV51"})
+            with patch.object(hil, "prompt_line", side_effect=["YES", EOFError()]):
+                with self.assertRaises(EOFError):
+                    run.output_change_sequence(cli)
+            run.general_call_sequence(cli)
+            run.record_static_limitations()
+            run.write_outputs(args)
+            summary = json.loads((run.output_dir / "summary.json").read_text(encoding="utf-8"))
+            report = (run.output_dir / "report.md").read_text(encoding="utf-8")
+        self.assertNotIn("gc arm", cli.commands)
+        self.assertIn("Restore unverified", report)
+        self.assertTrue(any("Wiper endpoints" in item for item in run.limitations))
+        self.assertTrue(summary["restore"]["required"])
+        self.assertFalse(summary["restore"]["verified"])
+        self.assertEqual(hil.FAIL_RESTORE_UNCERTAIN, summary["verdict"])
+
+    def test_interrupted_broadcast_discards_earlier_restore_readbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = make_args(tmp, include_output_change=True, include_general_call=True,
+                             confirm_isolated_bus=True, operator_prompts=True)
+            run = hil.HilRun(args)
+            cli = FakeCli({"state": "variant=HV51"})
+            with patch.object(hil, "prompt_line", return_value="YES"):
+                run.output_change_sequence(cli)
+            self.assertTrue(run.restore_verified)
+            self.assertEqual(0x7F, run.final_state["wiper"])
+            with patch.object(hil, "prompt_line", side_effect=["ISOLATED_SAFE", EOFError()]):
+                with self.assertRaises(EOFError):
+                    run.general_call_sequence(cli)
+            self.assertEqual({}, run.final_state)
+            self.assertEqual(hil.FAIL_RESTORE_UNCERTAIN, run.verdict())
+
+    def test_later_offline_state_invalidates_reported_restore(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = make_args(tmp, include_output_change=True, operator_prompts=True)
+            run = hil.HilRun(args)
+            cli = FakeCli({"state": ["resolution=8", "online=1", "online=0"]})
+            with patch.object(hil, "prompt_line", return_value="YES"):
+                run.output_change_sequence(cli)
+            self.assertTrue(run.restore_verified)
+            run.run_command(cli, "state", "soak-final")
+            run.write_outputs(args)
+            summary = json.loads((run.output_dir / "summary.json").read_text(encoding="utf-8"))
+        self.assertEqual(hil.FAIL_RESTORE_UNCERTAIN, summary["verdict"])
+        self.assertFalse(summary["restore"]["verified"])
+
+    def test_failed_restore_read_cannot_verify_even_with_matching_value(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            args = make_args(tmp, include_output_change=True, operator_prompts=True)
+            run = hil.HilRun(args)
+            cli = FakeCli({"state": "resolution=8",
+                           "readtcon": ["tcon=0xFF", "readtcon: I2C_TIMEOUT\ntcon=0xFF"]})
+            with patch.object(hil, "prompt_line", return_value="YES"):
+                run.output_change_sequence(cli)
+        self.assertFalse(run.restore_verified)
+        self.assertEqual(hil.FAIL_RESTORE_UNCERTAIN, run.verdict())
 
     def test_restore_records_final_state_after_output_change(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
