@@ -1,43 +1,50 @@
 # MCP45HVX1 Release Checklist
 
-Runbook for cutting a software release of this library. It does not grant
-production-readiness, analog-accuracy, high-voltage-safety, field-deployment,
-or General Call safety approval; those remain gated by the physical evidence in
+This checklist covers software releases. Claims about production readiness,
+analog accuracy, high-voltage safety, field deployment or General Call safety
+require separate physical evidence under
 [`MCP45HVX1_HARDWARE_VALIDATION.md`](MCP45HVX1_HARDWARE_VALIDATION.md).
 
 Throughout, `X.Y.Z` is the version being released and `vX.Y.Z` its annotated
 tag. Release type is a pre-production software package unless the hardware
 gates at the end of this document have been satisfied and recorded.
 
-## 1. Set The Version
+## 1. Synchronize And Inspect Before Editing
 
-`scripts/generate_version.py` is the single source of truth. It propagates the
-version from `library.json` into `include/MCP45HVX1/Version.h`,
-`idf_component.yml`, and `Doxyfile`.
+Start on `main`. Check the branch and upstream before any fast-forward.
 
 ```bash
-python scripts/generate_version.py set X.Y.Z    # or: bump patch|minor|major
+git status --short --branch
+git branch -vv
+git fetch --prune origin
+git rev-list --left-right --count HEAD...origin/main
+```
+
+If behind, fast-forward with `git merge --ff-only origin/main` when safe.
+Resolve divergence without force-pushing or disturbing unrelated work.
+Record the synchronized starting commit as `START_SHA`. Confirm the release
+tree is clean and the new tag is unused locally and on the remote.
+
+```bash
+git status --short --branch
+git rev-parse HEAD origin/main
+git tag --list vX.Y.Z
+git ls-remote --tags origin refs/tags/vX.Y.Z
+```
+
+## 2. Finalize The Version And Changelog
+
+Use the generator to synchronize `library.json`, `include/MCP45HVX1/Version.h`,
+`idf_component.yml` and `Doxyfile`.
+
+```bash
+python scripts/generate_version.py set X.Y.Z
 python scripts/generate_version.py check
 ```
 
-`check` must report all three generated files up to date. The Markdown docs are
-hand-maintained and are not covered by that check — grep for the previous
-version before tagging.
-
-## 2. Synchronize And Inspect
-
-```bash
-git switch main
-git fetch --prune origin
-git pull --ff-only
-git status --short --branch
-git log -1 --oneline --decorate
-git tag --list vX.Y.Z
-```
-
-Expected: on `main`, synchronized with `origin/main`, clean worktree, and
-`vX.Y.Z` does not already exist. Stop on a dirty, divergent, or conflicted
-state; never force a synchronization over someone's work.
+Move the `Unreleased` entries into a dated `X.Y.Z` section grouped by change
+type. Preserve explicit limits on hardware claims. Check hand-maintained
+version references before validating the complete candidate.
 
 ## 3. Validate Locally
 
@@ -45,35 +52,22 @@ state; never force a synchronization over someone's work.
 python tools/validate.py
 ```
 
-The aggregate validator runs, in order:
+Check the contract, artifact and version guards, parser and tooling tests,
+standalone core and CLI compiles, CLI regressions, native tests and Arduino
+ESP32-S3/S2 builds. Record skipped steps and resolve failures before tagging.
 
-- Python syntax and the HIL evidence parser tests
-- generated version/header consistency
-- the core timing, generated-artifact, Arduino CLI, and ESP-IDF boundary guards
-- three standalone `g++` compiles: the core alone, the Arduino CLI, and the
-  Arduino CLI with color disabled (`MCP45HVX1_CLI_ENABLE_COLOR=0`)
-- the native test suite
-- Arduino ESP32-S2 and ESP32-S3 builds
-
-Individual PlatformIO commands, if needed (`.\scripts\pio.cmd` on Windows):
+Run both Doxygen checks separately. Warnings are fatal.
 
 ```bash
-pio test -e native
-pio run -e esp32s3dev
-pio run -e esp32s2dev
-pio pkg pack
-```
-
-Doxygen is validated separately; warnings are fatal and output stays under the
-ignored `.pio/doxygen/`:
-
-```bash
+doxygen Doxyfile.api
 doxygen Doxyfile
 ```
 
-If `idf.py` is installed, record native ESP-IDF builds too; otherwise cite the
-ESP-IDF matrix jobs from CI. Do not claim a local ESP-IDF build without a local
-log.
+If `idf.py` is installed, run the following builds in a clean, temporary copy
+of the same candidate outside the packaging checkout. PlatformIO exports
+`examples/**`, so generated ESP-IDF files there could enter the archive.
+Record local build logs or, if `idf.py` is unavailable, cite the ESP-IDF
+matrix jobs from CI.
 
 ```bash
 idf.py -C examples/espidf_basic set-target esp32s2 build
@@ -82,61 +76,98 @@ idf.py -C examples/espidf_basic set-target esp32s3 build
 
 ## 4. Inspect The Package
 
-```powershell
-Get-Item .\MCP45HVX1-X.Y.Z.tar.gz | Select-Object Name,Length,LastWriteTime
-Get-FileHash .\MCP45HVX1-X.Y.Z.tar.gz -Algorithm SHA256
-Remove-Item -LiteralPath .\MCP45HVX1-X.Y.Z.tar.gz
+Replace `ARCHIVE` with a fresh absolute path ending in
+`MCP45HVX1-X.Y.Z.tar.gz` outside the checkout. Use `.\scripts\pio.cmd` for
+`pio` on Windows. Inspect the actual PlatformIO archive without extracting it.
+
+```bash
+pio pkg pack --output "ARCHIVE"
+tar -tf "ARCHIVE"
+```
+
+Compare every member with the export rules in `library.json`. Stop if any
+public header under `include/MCP45HVX1/`, `src/MCP45HVX1.cpp` or
+`scripts/generate_version.py` is missing. The generator is required by the
+pre/post build hooks in `platformio.ini`. Reject unexpected scripts, PDFs,
+`test/`, `tests/`, `tools/`, `.github/`, caches and build output, including
+inside examples.
+
+The ESP-IDF manifest `idf_component.yml` excludes all of `scripts/` and
+reference PDFs. Record this as manifest review unless an ESP-IDF archive
+was separately inspected.
+
+Only after the member check passes, record the name, byte count and SHA-256
+of that same archive.
+
+```bash
+python -c "import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(p.name, p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())" "ARCHIVE"
 python tools/check_generated_artifacts.py
-git status --short
+git diff --check
 ```
 
-Packages include headers, source, examples, metadata, and the maintained
-Markdown docs. Tests, tools, scripts, CI metadata, PDFs, caches, and local
-build output stay excluded by the policy in `library.json` and
-`idf_component.yml`. Remove the archive before committing or tagging.
+## 5. Commit, Push And Check Every Release SHA
 
-## 5. Review Main-Branch CI
+Stage only the validated release changes, review `git diff --cached` and
+run `git diff --cached --check`. Commit and push each release commit separately
+so each receives CI. Fetch and check that `git rev-parse HEAD origin/main`
+prints the same full SHA twice. Confirm a clean tree. Use
+`git rev-list --reverse START_SHA..HEAD` to reconcile the release commits
+with the CI record.
+
+For **each** release commit, including the final tag target, substitute the
+full commit ID for `SHA` and the matching workflow run ID for `RUN_ID`.
 
 ```bash
-gh run list --workflow CI --branch main --limit 10
-gh run watch <MAIN_RUN_ID> --exit-status
-gh run view <MAIN_RUN_ID> --log-failed
+gh run list --workflow CI --branch main --commit SHA
+gh run watch RUN_ID --exit-status
+gh run view RUN_ID --json headBranch,headSha,status,conclusion,jobs,url
 ```
 
-`--log-failed` prints nothing when no job failed. The workflow covers Arduino
-ESP32-S2/S3 builds, native tests, package validation, documentation, the
-contract guards, and pure ESP-IDF builds for both targets.
+Require `headBranch` to be `main` and `headSha` to match the full SHA. Wait for
+`completed` and inspect all job conclusions. Resolve failures under step 7.
+If a run is missing, dispatch CI on the matching ref and verify the SHA again.
+Block tagging until every release commit has a complete CI result and every
+failure has a verified fix. Tag only the final SHA with a complete successful
+run, including Arduino and ESP-IDF builds on both targets, native tests,
+package validation and documentation. If the candidate changes, repeat
+validation and CI.
 
-## 6. Update The Changelog
+## 6. Verify The Tag Run Before Publication
 
-Move the `Unreleased` entries into a new `X.Y.Z` section with the release date,
-grouped by change type. State explicitly what the release does *not* claim.
-
-## 7. Tag And Publish
+Create the annotated tag explicitly on the verified SHA. Confirm the remote
+tag peels to that commit, then locate the new tag push run.
 
 ```bash
-git tag -a vX.Y.Z -m "MCP45HVX1 vX.Y.Z"
-git show --no-patch --decorate vX.Y.Z
-git push origin vX.Y.Z
+git tag -a vX.Y.Z SHA -m "MCP45HVX1 vX.Y.Z"
+git push origin refs/tags/vX.Y.Z
+git ls-remote origin 'refs/tags/vX.Y.Z^{}'
+gh run list --workflow CI --event push --commit SHA --json databaseId,headBranch,headSha,createdAt,url
+gh run watch TAG_RUN_ID --exit-status
+gh run view TAG_RUN_ID --json event,headBranch,headSha,status,conclusion,jobs,url
 ```
 
-The tag push triggers CI. Review that run before publishing the release:
+Require the new `push` run for `vX.Y.Z`, the verified `headSha` and success
+of every job. The main run at the same SHA cannot satisfy this gate.
+Reconfirm the remote tag target before publishing. Replace `NOTES` with
+the release notes file drawn from the finalized changelog, including its
+hardware limitations.
 
 ```bash
-gh run watch <TAG_RUN_ID> --exit-status
+gh release create vX.Y.Z --verify-tag --title "MCP45HVX1 vX.Y.Z" --notes-file "NOTES" --latest
 ```
 
-Then create the GitHub release against the existing tag, titled
-`MCP45HVX1 vX.Y.Z`, using the changelog section as the release notes and
-keeping the explicit non-claim paragraph. Mark it latest only after the tag CI
-passes.
+## 7. Resolve Failures Before Publication
 
-```bash
-gh release create vX.Y.Z --verify-tag --title "MCP45HVX1 vX.Y.Z" --notes-file <notes> --latest
-```
+Stop publication on any failure. Inspect `gh run view RUN_ID --log-failed`,
+fix the cause without weakening checks, and repeat steps 3–5 for the fix.
+Record each failed run URL, cause, fixing commit and replacement run.
 
-Do not move or recreate a published tag. If the tag run fails, fix `main`,
-prepare a new version, and preserve the failed evidence.
+If the tag was already pushed, confirm the release is still **unpublished**
+and that the remote tag still points to the failed candidate. Move only that
+unpublished annotated tag to the verified fixing commit under `AGENTS.md`.
+Repeat the remote target check and require a fresh successful tag push run
+under step 6 before publishing. Never move or recreate a published tag or
+force-push a branch.
 
 ## Hardware And Documentation Gates
 
@@ -161,8 +192,9 @@ Record in the release notes or release issue:
 | Field | Value |
 |---|---|
 | Release commit | clean `main` tip selected for `vX.Y.Z` |
-| Main CI URL | record after the release commit passes |
-| Tag CI URL | record after `vX.Y.Z` passes |
+| Main CI | Each release SHA and run URL, including the final target |
+| Tag CI | Tag name, verified commit and successful tag run URL |
+| Failed runs | Each run URL, cause, fixing commit and replacement run |
 | Package name / size / SHA-256 | record from the final clean tree |
 | HIL verdict and fixture | record the run, board, and scope |
 | Remaining risk acceptance | list every gate still open |

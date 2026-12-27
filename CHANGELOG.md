@@ -114,6 +114,12 @@ the current behavior.
 
 ### Fixed
 
+- A failed addressed read can no longer make `readLastAddress()` cache a byte
+  under the wrong register or falsely verify an outstanding write.
+- `dev.begin(dev.getConfig())` now copies the active configuration before
+  resetting driver state, preserving callbacks and the configured startup policy.
+- The release checklist requires CI for each release commit and the final tag.
+  It distinguishes the PlatformIO version generator from ESP-IDF script exclusions.
 - Startup write ordering now considers the current and target TCON topology,
   including partial reconnections and leaving software shutdown.
 - `pollJob()` reports `INVALID_PARAM` when no job has been started; completed

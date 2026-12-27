@@ -12,6 +12,12 @@ M8 and L3 identify narrower documentation issues in the release checklist.
 The rest are closed or superseded. The original severity labels below
 identify findings in the old report and do not assign current priority.
 
+**Follow-up.** The [release checklist](MCP45HVX1_RELEASE_CHECKLIST.md)
+now covers the PlatformIO archive and the ESP-IDF manifest separately
+in §4 (L3). Sections 1–3 and 5–7 align release preparation, commit CI and
+unpublished tag recovery with `AGENTS.md` (M8). These documentation issues
+are closed. The historical table records the earlier state. Q1 remains open.
+
 The audit branch contains only a report beyond its common history with
 `main`. Both code branches are ancestors of `main`. Preserve the report tip
 before retiring that branch. All three retained branches were left intact.
