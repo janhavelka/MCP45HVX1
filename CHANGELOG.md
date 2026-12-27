@@ -120,6 +120,8 @@ the current behavior.
   resetting driver state, preserving callbacks and the configured startup policy.
 - The release checklist requires CI for each release commit and the final tag.
   It distinguishes the PlatformIO version generator from ESP-IDF script exclusions.
+- The PlatformIO archive now includes `Doxyfile`, which the version generator
+  reads when building the examples from the unpacked project.
 - Startup write ordering now considers the current and target TCON topology,
   including partial reconnections and leaving software shutdown.
 - `pollJob()` reports `INVALID_PARAM` when no job has been started; completed

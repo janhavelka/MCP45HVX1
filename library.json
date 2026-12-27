@@ -55,6 +55,7 @@
       "examples/**",
       "scripts/generate_version.py",
       "CMakeLists.txt",
+      "Doxyfile",
       "idf_component.yml",
       "library.json",
       "platformio.ini",

@@ -78,26 +78,35 @@ idf.py -C examples/espidf_basic set-target esp32s3 build
 
 Replace `ARCHIVE` with a fresh absolute path ending in
 `MCP45HVX1-X.Y.Z.tar.gz` outside the checkout. Use `.\scripts\pio.cmd` for
-`pio` on Windows. Inspect the actual PlatformIO archive without extracting it.
+`pio` on Windows. List the PlatformIO archive members before extraction.
 
 ```bash
 pio pkg pack --output "ARCHIVE"
 tar -tf "ARCHIVE"
 ```
 
-Compare every member with the export rules in `library.json`. Stop if any
-public header under `include/MCP45HVX1/`, `src/MCP45HVX1.cpp` or
-`scripts/generate_version.py` is missing. The generator is required by the
-pre/post build hooks in `platformio.ini`. Reject unexpected scripts, PDFs,
-`test/`, `tests/`, `tools/`, `.github/`, caches and build output, including
-inside examples.
+Compare every member with the export rules in `library.json`. Require all
+public headers under `include/MCP45HVX1/`, `src/MCP45HVX1.cpp`,
+`platformio.ini` and its pre/post hook `scripts/generate_version.py`.
+Require the generator's inputs `library.json`, `idf_component.yml` and `Doxyfile`.
+Reject unexpected scripts, PDFs, `test/`, `tests/`, `tools/`, `.github/`,
+caches and build output, including inside examples.
+
+After the member check passes, unpack that archive into a fresh empty
+directory outside the checkout. Substitute its path for `UNPACKED` and
+verify the packaged version files with the packaged generator.
+
+```bash
+tar -xf "ARCHIVE" -C "UNPACKED"
+python "UNPACKED/scripts/generate_version.py" check
+```
 
 The ESP-IDF manifest `idf_component.yml` excludes all of `scripts/` and
 reference PDFs. Record this as manifest review unless an ESP-IDF archive
 was separately inspected.
 
-Only after the member check passes, record the name, byte count and SHA-256
-of that same archive.
+Only after both PlatformIO checks pass, record the name, byte count and
+SHA-256 of that same archive.
 
 ```bash
 python -c "import hashlib, pathlib, sys; p = pathlib.Path(sys.argv[1]); print(p.name, p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest())" "ARCHIVE"
@@ -114,8 +123,10 @@ prints the same full SHA twice. Confirm a clean tree. Use
 `git rev-list --reverse START_SHA..HEAD` to reconcile the release commits
 with the CI record.
 
-For **each** release commit, including the final tag target, substitute the
-full commit ID for `SHA` and the matching workflow run ID for `RUN_ID`.
+Check **each** release commit, including the final tag target, while it is
+still the tip of `main`. Substitute the full commit ID for `SHA` and the
+matching workflow run ID for `RUN_ID`. If no run appears, dispatch
+`gh workflow run CI --ref main` and repeat the lookup.
 
 ```bash
 gh run list --workflow CI --branch main --commit SHA
@@ -125,12 +136,14 @@ gh run view RUN_ID --json headBranch,headSha,status,conclusion,jobs,url
 
 Require `headBranch` to be `main` and `headSha` to match the full SHA. Wait for
 `completed` and inspect all job conclusions. Resolve failures under step 7.
-If a run is missing, dispatch CI on the matching ref and verify the SHA again.
 Block tagging until every release commit has a complete CI result and every
 failure has a verified fix. Tag only the final SHA with a complete successful
 run, including Arduino and ESP-IDF builds on both targets, native tests,
 package validation and documentation. If the candidate changes, repeat
 validation and CI.
+
+Before tagging, repeat step 4 from the clean tree at the verified final SHA.
+Use that archive's name, size and SHA-256 in the final record.
 
 ## 6. Verify The Tag Run Before Publication
 
