@@ -111,7 +111,11 @@ The device can accept the register command before a combined read times out.
 It retains the selected address across Stop and repeated Start (DS20005304B
 §7.5, Figures 7-4 and 7-5, note 3). The driver treats the pointer as unknown
 after an addressed read fails in transport. A local rejection before I2C
-leaves it unchanged.
+leaves it unchanged. The `i2cWriteRead` callback must reserve `INVALID_CONFIG`,
+`INVALID_PARAM`, `NOT_INITIALIZED` and `UNSUPPORTED` for those local rejections.
+If the command may have reached the device, report the transport error or
+`I2C_ERROR` when the cause is unknown.
+
 A malformed response cannot establish a selection. It preserves a previously
 known selection only when the attempted register was already selected.
 These rules apply to both tracked reads and the raw read in `probe()`.

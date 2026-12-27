@@ -474,9 +474,13 @@ void test_begin_reads_and_caches_registers() {
 
 void test_begin_accepts_its_own_config_reference() {
   FakeBus bus;
+  FakeBus control;
+  FakeBus clockSource;
   bus.resolution = Resolution::Bits7;
   bus.wiper = 0x42;
   Config cfg = makeConfig(bus);
+  cfg.controlUser = &control;
+  cfg.timeUser = &clockSource;
   cfg.i2cAddress = 0x3F;
   cfg.i2cTimeoutMs = 37;
   Driver dev;
@@ -489,11 +493,12 @@ void test_begin_accepts_its_own_config_reference() {
     TEST_ASSERT_EQUAL_HEX8(cfg.i2cAddress, active.i2cAddress);
     TEST_ASSERT_EQUAL_UINT8(cfg.resolution, active.resolution);
     TEST_ASSERT_EQUAL_UINT32(cfg.i2cTimeoutMs, active.i2cTimeoutMs);
+    TEST_ASSERT_EQUAL_UINT8(cfg.offlineThreshold, active.offlineThreshold);
     TEST_ASSERT_TRUE(active.i2cWrite == cfg.i2cWrite && active.i2cWriteRead == cfg.i2cWriteRead);
     TEST_ASSERT_TRUE(active.busReset == cfg.busReset && active.nowMs == cfg.nowMs);
     TEST_ASSERT_EQUAL_PTR(&bus, active.i2cUser);
-    TEST_ASSERT_EQUAL_PTR(&bus, active.controlUser);
-    TEST_ASSERT_EQUAL_PTR(&bus, active.timeUser);
+    TEST_ASSERT_EQUAL_PTR(&control, active.controlUser);
+    TEST_ASSERT_EQUAL_PTR(&clockSource, active.timeUser);
     TEST_ASSERT_EQUAL_UINT32(firstRead + 2, bus.readCalls);
     TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
     TEST_ASSERT_EQUAL_HEX8(0x3F, bus.readAddrLog[firstRead]);
@@ -1435,6 +1440,18 @@ void test_read_last_address() {
   uint8_t value = 0;
   TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
   TEST_ASSERT_EQUAL_HEX8(0xFB, value);
+
+  // A probe selects Wiper but only its tracked readback can verify the write.
+  bus.writeErrorAfterMutationRemaining = 1;
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_ERROR, dev.writeWiper(0x43).code);
+  TEST_ASSERT_TRUE(dev.probe().ok());
+  TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
+  TEST_ASSERT_FALSE(dev.getSettings().cachedWiperKnown);
+  TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x43, value);
+  TEST_ASSERT_TRUE(dev.getSettings().cachedWiperKnown);
+  TEST_ASSERT_EQUAL_HEX8(0x43, dev.getSettings().cachedWiper);
+  TEST_ASSERT_FALSE(dev.hardwareStateUncertain());
 }
 
 static void checkUnattributedLastRead(Driver& dev, FakeBus& bus, uint8_t expected) {
@@ -1526,19 +1543,30 @@ void test_rejected_addressed_frames_require_valid_reselection() {
     TEST_ASSERT_EQUAL_UINT8(Err::REGISTER_MISMATCH, dev.readRegister(target, value).code);
     TEST_ASSERT_EQUAL_HEX8(0xAA, value);
     TEST_ASSERT_EQUAL_HEX8(target, bus.lastReg);
-    TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
+    const SettingsSnapshot failed = dev.getSettings();
+    TEST_ASSERT_FALSE(failed.addressPointerKnown);
+    TEST_ASSERT_TRUE(failed.cachedWiperKnown && failed.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(0x42, failed.cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, failed.cachedTcon);
 
-    // Unknown selection skips register validation but still enforces the MSB.
     bus.wiper = 0x43;
     bus.tcon = 0xFB;
+    bus.readMsb = 0;
+    checkUnattributedLastRead(dev, bus, readFakeReg(&bus, target));
+
+    // Unknown selection skips register validation but still enforces the MSB.
     bus.readMsb = 1;
     TEST_ASSERT_EQUAL_UINT8(Err::REGISTER_MISMATCH, dev.readLastAddress(value).code);
     TEST_ASSERT_EQUAL_HEX8(0xAA, value);
+    TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
     bus.readMsb = 0;
-    checkUnattributedLastRead(dev, bus, readFakeReg(&bus, target));
     TEST_ASSERT_TRUE(dev.readRegister(target, value).ok());
-    TEST_ASSERT_TRUE(dev.getSettings().addressPointerKnown);
-    TEST_ASSERT_EQUAL_HEX8(target, dev.getSettings().addressPointer);
+    const SettingsSnapshot selected = dev.getSettings();
+    TEST_ASSERT_TRUE(selected.addressPointerKnown);
+    TEST_ASSERT_EQUAL_HEX8(target, selected.addressPointer);
+    TEST_ASSERT_TRUE(selected.cachedWiperKnown && selected.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_WIPER0 ? bus.wiper : 0x42, selected.cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_TCON0 ? bus.tcon : 0xFF, selected.cachedTcon);
   }
 }
 
@@ -2001,6 +2029,7 @@ void test_successful_readback_clears_uncertainty_only_after_all_unknown_verified
   TEST_ASSERT_FALSE(snap.cachedWiperKnown);
   TEST_ASSERT_FALSE(snap.cachedTconKnown);
   TEST_ASSERT_TRUE(snap.hardwareStateUncertain);
+  checkUnattributedLastRead(dev, bus, bus.tcon);
 
   uint8_t value = 0;
   TEST_ASSERT_TRUE(dev.readWiper(value).ok());
@@ -2416,6 +2445,9 @@ void test_require_read_msb_zero_can_be_disabled() {
 
   uint8_t value = 0;
   TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+  bus.failReadAfterCommandCall = bus.readCalls + 1;
+  TEST_ASSERT_EQUAL_UINT8(Err::I2C_ERROR, dev.readTcon(value).code);
+  checkUnattributedLastRead(dev, bus, bus.tcon);
 }
 
 void test_zero_step_commands_are_noops() {

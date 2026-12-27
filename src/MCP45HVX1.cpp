@@ -335,29 +335,15 @@ Status MCP45HVX1::recover() {
   }
 
   const bool startedOffline = _driverState == DriverState::OFFLINE;
-  uint8_t wiper = 0;
-  Status st = _readRegisterTracked(cmd::REG_WIPER0, wiper);
-  if (!st.ok()) {
-    if (startedOffline) {
-      _reassertOfflineLatch();
-    }
-    return st;
+  uint8_t value = 0;
+  Status st = _readRegisterTracked(cmd::REG_WIPER0, value);
+  if (st.ok()) {
+    st = _readRegisterTracked(cmd::REG_TCON0, value);
   }
-  _syncRegister(cmd::REG_WIPER0, wiper);
-  _markRegisterReadbackVerified(cmd::REG_WIPER0);
-
-  uint8_t tcon = 0;
-  st = _readRegisterTracked(cmd::REG_TCON0, tcon);
-  if (!st.ok()) {
-    if (startedOffline) {
-      _reassertOfflineLatch();
-    }
-    return st;
+  if (!st.ok() && startedOffline) {
+    _reassertOfflineLatch();
   }
-  _syncRegister(cmd::REG_TCON0, tcon);
-  _markRegisterReadbackVerified(cmd::REG_TCON0);
-
-  return Status::Ok();
+  return st;
 }
 
 Status MCP45HVX1::resetI2cState() {
@@ -631,13 +617,7 @@ Status MCP45HVX1::readRegister(uint8_t reg, uint8_t& value) {
     return _offlineStatus();
   }
 
-  Status st = _readRegisterTracked(reg, value);
-  if (!st.ok()) {
-    return st;
-  }
-  _syncRegister(reg, value);
-  _markRegisterReadbackVerified(reg);
-  return Status::Ok();
+  return _readRegisterTracked(reg, value);
 }
 
 Status MCP45HVX1::writeRegister(uint8_t reg, uint8_t value) {
@@ -839,8 +819,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
         if (!st.ok()) {
           return st;
         }
-        _syncRegister(cmd::REG_WIPER0, wiper);
-        _markRegisterReadbackVerified(cmd::REG_WIPER0);
         _job.snapshot.registers.wiper = wiper;
         _job.phase = 1;
         return Status::Ok();
@@ -851,8 +829,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
       if (!st.ok()) {
         return st;
       }
-      _syncRegister(cmd::REG_TCON0, tcon);
-      _markRegisterReadbackVerified(cmd::REG_TCON0);
       _job.snapshot.registers.tcon = tcon;
       _job.snapshot.registersValid = true;
       _completeJob(Status::Ok());
@@ -866,9 +842,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
         if (!st.ok()) {
           return st;
         }
-        _syncRegister(cmd::REG_TCON0, tcon);
-        _markRegisterReadbackVerified(cmd::REG_TCON0);
-
         const uint8_t next = _applyTerminalBit(tcon, _terminalMask(_job.terminal),
                                                _job.terminalEnabled);
         if (next == tcon) {
@@ -920,8 +893,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
           }
           return st;
         }
-        _syncRegister(cmd::REG_WIPER0, wiper);
-        _markRegisterReadbackVerified(cmd::REG_WIPER0);
         _job.snapshot.registers.wiper = wiper;
         _job.phase = 1;
         if (_job.recoverStartedOffline) {
@@ -938,8 +909,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
         }
         return st;
       }
-      _syncRegister(cmd::REG_TCON0, tcon);
-      _markRegisterReadbackVerified(cmd::REG_TCON0);
       _job.snapshot.registers.tcon = tcon;
       _job.snapshot.registersValid = true;
       _completeJob(Status::Ok());
@@ -1058,7 +1027,12 @@ Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
 }
 
 Status MCP45HVX1::_readRegisterTracked(uint8_t reg, uint8_t& value) {
-  return _updateHealth(_readRegisterRaw(reg, value));
+  const Status st = _updateHealth(_readRegisterRaw(reg, value));
+  if (st.ok()) {
+    _syncRegister(reg, value);
+    _markRegisterReadbackVerified(reg);
+  }
+  return st;
 }
 
 Status MCP45HVX1::_readLastAddressTracked(uint8_t& value) {
@@ -1072,23 +1046,17 @@ Status MCP45HVX1::_readLastAddressTracked(uint8_t& value) {
                                         rx[cmd::READ_MSB_INDEX]));
   }
   const uint8_t readback = rx[cmd::READ_LSB_INDEX];
-  if (_addressPointerKnown && _isValidRegister(_addressPointer)) {
-    Status readbackStatus = validateRegisterReadback(_addressPointer, readback,
-                                                     _config.resolution);
-    if (!readbackStatus.ok()) {
-      return _recordFailure(readbackStatus);
+  if (_addressPointerKnown) {
+    st = validateRegisterReadback(_addressPointer, readback, _config.resolution);
+    if (!st.ok()) {
+      return _recordFailure(st);
     }
   }
-  st = _updateHealth(st);
-  if (!st.ok()) {
-    return st;
-  }
-  if (_addressPointerKnown && _isValidRegister(_addressPointer)) {
-    value = readback;
+  _updateHealth(st);
+  value = readback;
+  if (_addressPointerKnown) {
     _syncRegister(_addressPointer, value);
     _markRegisterReadbackVerified(_addressPointer);
-  } else {
-    value = readback;
   }
   return Status::Ok();
 }
