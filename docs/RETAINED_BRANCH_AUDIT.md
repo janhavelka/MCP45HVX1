@@ -1,86 +1,99 @@
 # Retained branch review
 
-Reviewed on 2026-10-23 against `main` at
-`d3eae4a01113d3badee1b6156571666bffe91ba2`, after fetching `origin` and
-confirming `main == origin/main`. This is the newest branch tip by commit
-date. The worktree was clean before this documentation change. Source line
-references below refer to that baseline, not to the older report.
+Rechecked on 2026-12-27 against `main` at `93ec952d76d9`. The
+[original report](https://github.com/janhavelka/MCP45HVX1/blob/0b365ded60337a49f675e9c6734a0f0d8472d27c/docs/MCP45HVX1_PRODUCTION_READINESS_EXPLORATION_REPORT.md)
+evaluated `6985d66`. The first branch reconciliation used `d3eae4a01113`
+on 2026-10-23.
 
-**Decision:** no missing software implementation was found from the retained
-production-readiness audit. Its only unique commit adds a historical report.
-The port and hardening branches are already ancestors of `main`. Preserve
-the remaining hardware qualification work below; the historical report branch
-can then be retired after its exact tip is archived. No branches were deleted
-or merged, and no driver behavior changed in this review.
+**No additional open driver defects from the 18 historical findings.**
+The two reproducible defects in the [functional audit](functional-audit-2026-12-25.md)
+are tracked separately. H3 remains open as physical qualification under Q1.
+M8 and L3 identify narrower documentation issues in the release checklist.
+The rest are closed or superseded. The original severity labels below
+identify findings in the old report and do not assign current priority.
+
+The audit branch contains only a report beyond its common history with
+`main`. Both code branches are ancestors of `main`. Preserve the report tip
+before retiring that branch. All three retained branches were left intact.
 
 ## Exact branch inventory
 
-Counts use `git rev-list --left-right --count main...origin/<branch>`:
-main-only commits first, branch-only commits second. A zero branch-only count
-means the tip is already in main's ancestry, even if the ref still exists.
+Counts are main-only / branch-only commits at `93ec952d76d9`, after fetching
+`origin`. A zero branch-only count means the tip is already in main's ancestry.
 
 | Retained branch | Exact tip | Main-only / branch-only | Disposition |
 | --- | --- | --- | --- |
-| `audit/mcp45hvx1-production-readiness-exploration` | `0b365ded60337a49f675e9c6734a0f0d8472d27c` | 45 / 1 | Report-only divergence; archive then retire after this reconciliation is accepted. |
-| `feature/mcp45hvx1-idf-port` | `3cbbdcbd1f85805a806ef8c5bf919aa5cb1459fc` | 48 / 0 | Already merged; eligible for normal branch cleanup. |
-| `hardening/mcp45hvx1-industry-readiness` | `650e8d2ea3a6f316ed06d5b461aed82529c081e5` | 22 / 0 | Already merged; eligible for normal branch cleanup. |
+| `audit/mcp45hvx1-production-readiness-exploration` | `0b365ded60337a49f675e9c6734a0f0d8472d27c` | 57 / 1 | Report only. Archive before retiring. |
+| `feature/mcp45hvx1-idf-port` | `3cbbdcbd1f85805a806ef8c5bf919aa5cb1459fc` | 60 / 0 | Already merged. |
+| `hardening/mcp45hvx1-industry-readiness` | `650e8d2ea3a6f316ed06d5b461aed82529c081e5` | 34 / 0 | Already merged. |
 
-The sole unique commit, `0b365ded60337a49f675e9c6734a0f0d8472d27c`
-(`docs: explore MCP45HVX1 production readiness`), adds only
-`docs/MCP45HVX1_PRODUCTION_READINESS_EXPLORATION_REPORT.md` (908 lines).
-`git cherry main origin/audit/mcp45hvx1-production-readiness-exploration`
-reports `+` because that document patch has no identical patch in main. It
-does not identify missing driver code. The report itself says exploration
-only/no implementation and was written against `6985d66`.
+The only unique commit, `0b365ded`, adds
+`docs/MCP45HVX1_PRODUCTION_READINESS_EXPLORATION_REPORT.md`. The `+` from
+`git cherry` refers to that document patch.
 
 ## Reconciliation of every historical finding
 
-The H/M/L identifiers are those in the retained report. "Implemented" means
-source and regression coverage exist at the reviewed baseline; it does not
-claim hardware qualification or a newly green remote CI run.
+Line references below use `93ec952d76d9`. Core and native test references are
+to `src/MCP45HVX1.cpp` and `test/test_basic.cpp`. CLI references are to the
+Arduino and ESP-IDF examples' respective `main.cpp` files.
 
-| Old finding | Current disposition and evidence |
-| --- | --- |
-| H1: ambiguous failed writes leave known cache | Implemented. `src/MCP45HVX1.cpp:664` routes failed state-changing register writes to `_markHardwareStateUncertain`; General Call paths at 710 and step paths at 1149 preserve uncertainty too. Readback is required per register (`src/MCP45HVX1.cpp:1368`). Mutation-then-failure regressions begin at `test/test_basic.cpp:1592`, including TCON, raw register, INC/DEC, General Call and multi-register readback. |
-| H2: optional startup writes lose recovery path | Implemented. `begin()` establishes the baseline binding at `src/MCP45HVX1.cpp:127` before optional writes, preserving an initialized diagnostic/recovery path after a write failure. Tests at `test/test_basic.cpp:764` and 805 mutate hardware then fail and exercise recovery. The public contract is at `include/MCP45HVX1/MCP45HVX1.h:162`. |
-| H3: hardware evidence missing | Partially closed as evidence, not a code defect. Safe-only ESP32-S2/MCP45HV51 results now exist, including an eight-hour soak and a targeted 2026-08-05 run. Output-changing and physical qualification remain open; see Q1 below. |
-| H4: errata isolation not a release gate | Implemented documentation/tooling. `docs/DEVICE_REFERENCE.md` explains Rev A1/A2 markings and the dedicated-bus issue; the hardware checklist records marking/topology and the release checklist gates production claims. Physical evidence for the intended deployment remains Q1. |
-| H5: IDF token-only parity, unbounded numbers, inert color, no build gate | Implemented. Native IDF uses `parseU32Bounded` at `examples/espidf_basic/main/main.cpp:278`, real conditional ANSI at 388, a null-bus scan guard at 953, safe self-test at 1321 and output-changing/restore self-test at 1402. `tools/check_idf_example_contract.py:231` onwards rejects unbounded handlers and placeholder regressions. `.github/workflows/ci.yml` builds native IDF v6.0.1 on S2/S3. Static checks/builds still do not prove real-device CLI parity. |
-| M1: bus reset can falsely restore READY | Implemented. `src/MCP45HVX1.cpp:383` resets interface state without using successful reset as a tracked device success. Header contract at `include/MCP45HVX1/MCP45HVX1.h:258` explicitly retains DEGRADED/OFFLINE and uncertainty; native reset/recovery tests cover this. |
-| M2: inconsistent uncertainty diagnostics | Implemented. Core snapshots contain `hardwareStateUncertain` and its error (`src/MCP45HVX1.cpp:298`); both CLIs report this state. IDF settings/state output is at `examples/espidf_basic/main/main.cpp:981` and 1008. The flag is no longer just an Arduino-local assumption. |
-| M3: begin/probe collapse transport errors | Implemented. `_presenceReadFailureStatus` maps definite address NACK only (`src/MCP45HVX1.cpp:1250`); other transport errors retain code/detail. Tests `test_begin_preserves_transport_status_except_address_nack` and `test_probe_preserves_transport_status_except_address_nack` exercise the distinction. |
-| M4: implicit copy/move | Implemented. All four operations are deleted at `include/MCP45HVX1/MCP45HVX1.h:142`; compile-time assertions are in `test/test_basic.cpp:28`. |
-| M5: hardware checklist too narrow | Implemented procedure; pending execution is Q1. `MCP45HVX1_HARDWARE_VALIDATION.md` covers safe/output-changing paths, analog measurements, pins, rails, faults, addresses and General Call, with explicit operator gates. |
-| M6: inconsistent POR/BOR timing | Superseded by consolidated reference. `docs/DEVICE_REFERENCE.md:304` records TBORD 10 us typical/20 us maximum and caller-owned rail sequencing. The hardware procedure repeats the prerequisite; the core does not add a hidden delay. |
-| M7: thin API contracts | Implemented in public headers and `MCP45HVX1_API_CONTRACT.md`: callback lifetime, serialization/ISR restrictions, startup side effects, cache validity, uncertainty and recovery are explicit. Strict Doxygen jobs exist in CI. |
-| M8: version/tag policy and production overclaims | Superseded by release history and maintained release checklist. Main describes published v1.1.0 and unreleased API-breaking work intended for 2.0.0; it explicitly separates pre-production software from physical qualification. Existing tags include v1.0.0 and v1.1.0. The old request to finalize 1.0.0 is obsolete. |
-| L1: incomplete address matrix | Implemented with a stronger current policy. `test/test_basic.cpp:420` checks all byte values; only `0x3C..0x3F` are accepted. The old request to preserve/test the disputed alternate range is superseded by its removal, not missing functionality. |
-| L2: stale reports | Superseded by maintained references/API/hardware/release documents in `docs/README.md`. The old report and obsolete CLI reports should not be restored as current guidance. |
-| L3: package export uncontrolled | Implemented. `library.json:51` has explicit include/exclude rules; the component manifest excludes reference PDFs and tooling. The release checklist includes artifact inspection. |
-| L4: stale security/contribution boilerplate | Closed. Current `SECURITY.md` and `CONTRIBUTING.md` no longer contain the cited NVS or absent clang-format claims. |
-| L5: writeWiperFraction clamp/reject mismatch | Implemented. Header at `include/MCP45HVX1/MCP45HVX1.h:380` explicitly distinguishes the rejecting output API from the clamping conversion helper. Regressions at `test/test_basic.cpp:2189` cover both variants and invalid/nonfinite fractions. |
+### High-severity findings in the original report
 
-Additional roadmap items were also traced: the HIL runner and parser now
-exist (`tools/run_hil_mcp45hvx1.py`, `tools/test_run_hil_mcp45hvx1_parser.py`);
-CLI/state/health guards are in the aggregate validator; poll-chunked jobs are
-implemented and tested. The old roadmap's proposed header-isolation guard is
-a possible extra test improvement, not evidence of a current broken public
-header or missing port. Standalone compilation is already in `tools/validate.py`.
+| ID and original concern | Verdict | Evidence and limits |
+| --- | --- | --- |
+| H1. Failed writes leave stale known caches | Closed for the write path | Ambiguous failures invalidate affected caches and pointer knowledge. Local rejections and definite address NACKs need no such invalidation. See core 681–685, 720–776, 1171–1175, 1347–1398 and tests 1592–1751. Functional finding 1 concerns a later misidentified readback. |
+| H2. Startup writes lose the recovery path | Closed | The driver binds after both baseline reads and before optional writes. Failure preserves a path to inspect the resulting state. Recovery reads both registers without rolling back earlier writes. See core 125–157, 349–380 and tests 764–876. |
+| H3. Missing hardware validation | Retain once as Q1 | The [hardware ledger](MCP45HVX1_HARDWARE_VALIDATION.md) records three safe-only runs for older packages on one ESP32-S2/MCP45HV51 fixture at `0x3C`. Output changes and physical deployment claims still lack the required evidence. |
+| H4. Errata isolation absent from release criteria | Procedure in place | The hardware and [release checklists](MCP45HVX1_RELEASE_CHECKLIST.md) require marking and bus review for hardware claims. DS80000649B Issue 1 applies when another client acknowledges its control byte on affected silicon, even outside General Call. Table B-1 identifies revisions without certifying a fix for each issue. Q1 covers the actual board. |
+| H5. ESP-IDF command parity and build gaps | Specific gaps closed | ESP-IDF 278–310 checks numeric bounds, 388 and 552 use conditional color, 953 guards scanning, 970–1010 reports symbolic status and cache state, and 1285–1318 and 1397–1451 implement output testing with a checked restore attempt. `tests/test_idf_console.cpp:157` checks overflow. CI builds IDF v6.0.1 for S2 and S3. These checks cover selected behavior without establishing full on-board parity. |
+
+### Medium-severity findings in the original report
+
+| ID and original concern | Verdict | Evidence and limits |
+| --- | --- | --- |
+| M1. Successful reset promotes health to READY | Closed | Reset invalidates pointer knowledge and tracks only callback failures. A successful reset leaves degraded or offline health unchanged. See core 383–398, 1030–1039 and tests 1480–1573. |
+| M2. Inconsistent uncertainty reporting | Specific omissions closed | Core 302–303 exposes uncertainty and its cause. Both CLIs include it in state output. Arduino passes the local restore flag to the stress summary as a separate `dirty` field. See Arduino 642–645, 2023, `examples/common/HealthView.h:111–143` and ESP-IDF 564–566, 997–1010, 1203–1204, 1247–1249. |
+| M3. Presence checks discard transport detail | Narrowed and closed | At `6985d66` the mapping lost the error class but preserved numeric `st.detail`. Now only a definite address NACK becomes `DEVICE_NOT_FOUND`. See core 105, 111, 344, 1250–1255 and tests 537, 1782. The core cannot infer distinctions absent from the callback. |
+| M4. Implicit driver copy and move | Closed | The old design allowed accidental duplication of live state. The report showed a risk without an observed failure. `MCP45HVX1.h:142–149` deletes all four operations and tests 28–35 assert the restriction. |
+| M5. Narrow hardware checklist | Procedure in place | The hardware matrix now covers rail cycling, pins, analog measurements, faults, address straps and General Call. Execution belongs to Q1. |
+| M6. Contradictory reset timing | Overstated and superseded | A missing separate `tPOR` value does not contradict a specified delay after reset exit. DS20005304B p. 5 gives `TBORD` as 10 µs typical and 20 µs maximum. [Reset guidance](DEVICE_REFERENCE.md) and the hardware checklist assign startup timing to the application. |
+| M7. Thin public contracts | Closed for the listed topics | `Config.h:76–82`, `MCP45HVX1.h:132–169,496–499` and the [API contract](MCP45HVX1_API_CONTRACT.md) cover lifetime, serialization, ISR restrictions, startup effects, cache validity, uncertainty, recovery and readback limits. |
+| M8. Version, changelog and tag policy | Original claim superseded, checklist needs clarification | Coexisting released and Unreleased sections are normal. Tags `v1.0.0` and `v1.1.0` exist. The README and changelog distinguish pre-production status and unreleased 2.0.0. Checklist §§5–7 put CI review before changelog finalization and prescribe a new version on tag failure. `AGENTS.md` requires CI on the exact final commit and moving a failed **unpublished** tag to the verified fix. |
+
+### Low-severity findings in the original report
+
+| ID and original concern | Verdict | Evidence and limits |
+| --- | --- | --- |
+| L1. Missing address cases | Coverage closed, alternate range rejected | Tests 420–443 exercise all 256 byte values. Only `0x3C..0x3F` pass. The proposed `0x5C..0x5F` option conflicts with DS20005304B §6.2.4, Table 6-2. Exclude it from both the CLI and the qualification matrix. |
+| L2. Stale reports | Superseded | The two old CLI reports described an earlier snapshot. Both were removed. The [IDF port notes](IDF_PORT.md) describe the native example and color behavior. |
+| L3. Uncontrolled package contents | Export policy in place, checklist overstates exclusions | The original repository size did not establish the size of a shipped package. Both manifests exclude reference PDFs. A local PlatformIO 6.1.19 archive contained no PDFs and included the required `scripts/generate_version.py` as specified in `library.json`. Release checklist §4 says all scripts are excluded. That is true of the IDF manifest only. |
+| L4. Generic security and contribution language | Closed | The obsolete NVS reference and assumption of a tracked clang-format file were removed from `SECURITY.md` and `CONTRIBUTING.md`. |
+| L5. Wiper fraction clamping | Documentation corrected | The old header promised clamping for the write. The implementation already rejected out-of-range values. `MCP45HVX1.h:363–384` distinguishes the clamping conversion from the rejecting write. See core 445–479 and tests 2188–2243 for both variants and invalid inputs. |
+
+### Other claims and proposed checks
+
+The original CLI, port and fault-injection sections repeat the gaps above.
+The HIL runner and parser now exist in `tools/run_hil_mcp45hvx1.py` and
+`tools/test_run_hil_mcp45hvx1_parser.py`. Parser tests supply no bench data.
+The suggested automated checks for isolated headers and agreement between
+prose and fraction behavior remain optional test improvements. Each of the
+five public headers compiled as the sole include in a C++17 syntax check.
+The current fraction behavior is tested directly.
 
 ## Open work and acceptance criteria
 
-### Q1: physical qualification before stronger deployment claims
+### Q1. Physical qualification before stronger deployment claims
 
-Priority: **required before production/high-voltage/analog/General Call claims**.
-This is an evidence task. The retained branch contains no implementation that
-can satisfy it, so keeping its branch open does not solve it.
+**Required before making production, high-voltage, analog or General Call
+safety claims.** This review checked the ledger entries only. It did not
+independently verify the raw HIL bundles.
 
 Use [the hardware procedure](MCP45HVX1_HARDWARE_VALIDATION.md) and
 [release checklist](MCP45HVX1_RELEASE_CHECKLIST.md). Existing safe-only runs
-cover one ESP32-S2/MCP45HV51 configuration and predate the audited main; they
-do not validate later code automatically.
+cover one ESP32-S2/MCP45HV51 configuration on earlier revisions. Their
+results apply only to the tested builds and fixture.
 
-Acceptance:
+To close Q1 for the intended deployment, complete the following steps.
 
 1. Record exact source commit/build, board, actual chip variant/RAB/marking,
    address straps, rails, load, SHDN/WLAT wiring, bus topology and instruments.
@@ -90,7 +103,7 @@ Acceptance:
    measurements, SHDN/WLAT behavior, rail-cycle POR/BOR and safe injected
    fault/recovery behavior. Extend to the intended variants/frameworks.
 4. Run General Call and high-voltage scenarios only with their documented
-   setup/operator gates; retain evidence and label unrun rows accurately.
+   setup and operator approval. Retain evidence and label unrun rows accurately.
 5. Attach raw bundles to the release/validation record and update the
    maintained ledger with measured outcomes and the exact tested revision.
 
@@ -98,19 +111,20 @@ No hardware was operated by this branch review.
 
 ## Reproduction and retain/retire workflow
 
-Run these read-only commands from the repository. Substitute the recorded
-baseline SHA for `main` to reproduce counts after future commits:
+Run these read-only commands with the recorded baseline and branch tips.
 
 ```powershell
 git status --short --branch
 git for-each-ref --sort=-committerdate --format='%(refname:short) %(objectname)' refs/remotes/origin
-git rev-list --left-right --count main...origin/audit/mcp45hvx1-production-readiness-exploration
-git log --format='%H %s' main..origin/audit/mcp45hvx1-production-readiness-exploration
-git cherry main origin/audit/mcp45hvx1-production-readiness-exploration
-git diff --stat main...origin/audit/mcp45hvx1-production-readiness-exploration
+git rev-list --left-right --count 93ec952d76d9...0b365ded6033
+git rev-list --left-right --count 93ec952d76d9...3cbbdcbd1f85
+git rev-list --left-right --count 93ec952d76d9...650e8d2ea3a6
+git log --format='%H %s' 93ec952d76d9..0b365ded6033
+git cherry 93ec952d76d9 0b365ded6033
+git diff --stat 93ec952d76d9...0b365ded6033
 git show 0b365ded60337a49f675e9c6734a0f0d8472d27c:docs/MCP45HVX1_PRODUCTION_READINESS_EXPLORATION_REPORT.md
-git merge-base --is-ancestor origin/feature/mcp45hvx1-idf-port main
-git merge-base --is-ancestor origin/hardening/mcp45hvx1-industry-readiness main
+git merge-base --is-ancestor 3cbbdcbd1f85 93ec952d76d9
+git merge-base --is-ancestor 650e8d2ea3a6 93ec952d76d9
 ```
 
 1. Keep this reconciliation and Q1 in the current branch. Do not cherry-pick
@@ -118,28 +132,16 @@ git merge-base --is-ancestor origin/hardening/mcp45hvx1-industry-readiness main
 2. Preserve the unique audit tip through an agreed archival ref or verified
    Git bundle before deleting its last branch reference. A SHA printed here
    alone does not protect an otherwise unreachable commit from garbage collection.
-3. Once this record and archive are accepted, retire the report branch; clean
-   up already-merged port/hardening refs through normal repository ownership.
+3. Once this record and archive are accepted, retire the report branch.
+   Leave cleanup of the merged port and hardening refs to the repository owners.
 4. Track future software changes on the current code and physical evidence
    in the maintained ledger. Rerun relevant tests and exact-final-commit CI
    for substantive changes, as required by `AGENTS.md`.
 
-## Validation and CI
+## Historical validation on 2026-10-23
 
-CI was inspected before editing: PlatformIO 6.1.19, S2/S3 Arduino builds,
-native/CLI tests, generated/version and contract guards, packaging, strict
-Doxygen, and native ESP-IDF v6.0.1 S2/S3 builds. The local aggregate command
-is `python tools/validate.py`; it does not run native IDF or Doxygen.
-
-This change is documentation-only. Local results on 2026-10-23:
-
-- `python tools/validate.py`: PASS. All contract/version/artifact guards,
-  HIL parser/tooling tests, standalone core/CLI compiles (including color-off),
-  executable Arduino CLI regression, native tests **88/88**, and Arduino
-  `esp32s3dev`/`esp32s2dev` builds passed; no validator step was skipped.
-- `doxygen Doxyfile`: PASS.
-- `git diff --check` and local documentation-link checks: PASS.
-
-Native ESP-IDF builds, package export, and hardware runs were not repeated
-for this documentation-only review. No remote workflow was dispatched and
-no old CI run is presented as verification of this documentation commit.
+The October review recorded a complete `python tools/validate.py` pass,
+including 88 native tests and both Arduino builds. Doxygen, whitespace
+and local link checks also passed. That review did not repeat native
+ESP-IDF builds, package export, hardware tests or remote CI. These results
+apply only to the October review.

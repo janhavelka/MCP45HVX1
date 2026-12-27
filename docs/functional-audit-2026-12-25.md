@@ -1,43 +1,104 @@
 # MCP45HVX1 functional bug audit
 
-2026-12-25 · [`main` at `b75382635f59`](https://github.com/janhavelka/MCP45HVX1/commit/b75382635f59d1b017594d7b73960b9546eb7858)
+Originally reviewed on 2026-12-25 at `b75382635f59`. Rechecked on 2026-12-27
+at [`93ec952d76d9`](https://github.com/janhavelka/MCP45HVX1/commit/93ec952d76d9a2ace4d69caf83b9c728f0569383).
+The driver, examples and tests were unchanged between those revisions.
 
-**2 confirmed functional bugs.**
+| Finding | Verdict | What a caller can observe |
+| --- | --- | --- |
+| 1. Stale address pointer | **Keep, medium** | A later receive-only read can silently update the wrong cache or clear a pending verification. The failure depends on which register the device selected. |
+| 2. Aliased configuration | **Keep, low** (was medium) | Reusing the driver's own configuration reference fails explicitly before I2C. A value copy works. |
 
-## Scope and evidence
+Both results were reproduced with the unmodified core, MinGW g++ 15.2 in
+C++17 mode and a fake bus. The model tracks Wiper, TCON and the last selected
+register separately. No hardware was operated. The
+[retained audit](RETAINED_BRANCH_AUDIT.md) covers the earlier production
+readiness findings and outstanding physical qualification.
 
-Framework-neutral core lifecycle, startup ordering, register framing, address-pointer tracking, wiper limits and math, terminal state, General Call, poll jobs, health and recovery, existing fault-injection tests, and CLI diagnostic/readback paths.
+## 1. A failed addressed read can leave the wrong register selected in software
 
-Reviewed the public API contract, device reference, implementation and fake I2C behavior. Compiled the unmodified core with g++ in C++17 mode and ran a focused fake-device probe. With an 8-bit wiper at 0x42, a successful Wiper read followed by a timeout after the TCON command was accepted left the driver's known pointer at Wiper. The subsequent receive-only operation returned OK and cached TCON's 0xFF as Wiper. The same probe showed begin(getConfig()) returns INVALID_CONFIG and leaves the previously initialized instance uninitialized. Existing read-failure injection returns before applying the command and misses the first case. No physical hardware was used.
+**Why this matters.** A receive-only read can return `OK` and mark the wrong
+register as verified. This affects the cache and diagnostics. The read itself
+does not write either register. A timeout alone cannot establish how far the
+bus transaction progressed.
 
-The native Unity test binary passed all 88 tests with none ignored. It was built directly from the driver and test sources with MinGW GCC 15.1 on Windows.
+[Microchip DS20005304B §7.5, Figures 7-4 and 7-5, note 3](https://ww1.microchip.com/downloads/aemDocuments/documents/MSLD/ProductDocuments/DataSheets/MCP45HVX1-Data-Sheet-DS20005304.pdf#page=61)
+shows the address in the command phase and retention across Stop and repeated
+Start. The callback reports one status for the combined transaction. In
+[`_readRegisterRaw` and `_readRegisterTracked`](https://github.com/janhavelka/MCP45HVX1/blob/93ec952d76d9a2ace4d69caf83b9c728f0569383/src/MCP45HVX1.cpp#L1045-L1099),
+an error or rejected response leaves the prior pointer marked known if it
+was known on entry. [`_readLastAddressTracked`](https://github.com/janhavelka/MCP45HVX1/blob/93ec952d76d9a2ace4d69caf83b9c728f0569383/src/MCP45HVX1.cpp#L1101-L1131)
+uses that pointer to validate, cache and verify the returned byte.
 
-[`src/MCP45HVX1.cpp:42-160`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L42-L160) · [`src/MCP45HVX1.cpp:349-417`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L349-L417) · [`src/MCP45HVX1.cpp:445-495`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L445-L495) · [`src/MCP45HVX1.cpp:640-778`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L640-L778) · [`src/MCP45HVX1.cpp:785-979`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L785-L979) · [`src/MCP45HVX1.cpp:1045-1223`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L1045-L1223) · [`src/MCP45HVX1.cpp:1347-1470`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L1347-L1470) · [`include/MCP45HVX1/CommandTable.h:49-153`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/include/MCP45HVX1/CommandTable.h#L49-L153) · [`include/MCP45HVX1/MCP45HVX1.h:290`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/include/MCP45HVX1/MCP45HVX1.h#L290) · [`docs/DEVICE_REFERENCE.md:117-131`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/docs/DEVICE_REFERENCE.md#L117-L131) · [`test/test_basic.cpp:247-286`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/test/test_basic.cpp#L247-L286) · [`examples/espidf_basic/main/main.cpp:1107-1126`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/examples/espidf_basic/main/main.cpp#L1107-L1126) · [`examples/01_basic_bringup_cli/main.cpp:1659-1673`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/examples/01_basic_bringup_cli/main.cpp#L1659-L1673)
+### Reproduction and controls
 
-## 1. An uncertain addressed read can cause a later read to update the wrong cache
+Start with Wiper `0x42`, TCON `0xFF`, strict MSB checking and the default
+offline threshold of five. Read Wiper successfully. On the next TCON read,
+let the fake device select TCON on command `0x4C`, then return `I2C_TIMEOUT`.
+For `readLastAddress()`, return the two bytes of the selected register without
+a command. Inspect `getSettings()` before and after the last read.
 
-**Medium severity.** A host model with a changed pointer reproduced a Wiper cache value of `0xFF` while the actual modeled Wiper stayed at `0x42`. The problem requires an intervening pointer change and a later receive-only read.
+| Case | Observed on the host |
+| --- | --- |
+| 8-bit, timeout after selection | The device points to TCON and the driver still reports Wiper. The last read returns `OK` and caches `0xFF` as Wiper. The modeled Wiper remains `0x42`. |
+| 8-bit, timeout before selection | Both pointers still select Wiper. The last read returns `0x42` and the cache stays correct. |
+| 8-bit, completed TCON transfer with MSB `0x01` or invalid TCON `0x0F` | The addressed read returns `REGISTER_MISMATCH`. A subsequent valid receive-only response reproduces the same misattribution. |
+| 7-bit, timeout after TCON selection | `0xFF` exceeds the Wiper limit. The last read returns `REGISTER_MISMATCH` and leaves cached Wiper at `0x42`. |
+| Start with TCON selected, then time out in `probe()` after selecting Wiper | Health stays `READY`. The last read rejects Wiper `0x42` as malformed TCON. This covers the raw read path. |
+| Tracked timeout with `offlineThreshold = 1` | `readLastAddress()` returns `OFFLINE` without another callback. |
 
-[`src/MCP45HVX1.cpp:1045-1098`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L1045-L1098) · [`src/MCP45HVX1.cpp:1101-1129`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L1101-L1129) · [`docs/DEVICE_REFERENCE.md:117-131`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/docs/DEVICE_REFERENCE.md#L117-L131) · [`test/test_basic.cpp:247-271`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/test/test_basic.cpp#L247-L271) · [`examples/espidf_basic/main/main.cpp:1107-1126`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/examples/espidf_basic/main/main.cpp#L1107-L1126)
+**False verification after an ambiguous write.** In a separate 8-bit run,
+the fake device applied a Wiper write of `0x43` before returning a timeout.
+A successful `probe()` selected Wiper and left its uncertainty pending.
+Repeating the late TCON failure and last read exposed the same error.
+The driver clears `hardwareStateUncertain()` while caching TCON's `0xFF` as
+Wiper. This is a consequence of finding 1. The original write did invalidate
+the cache as required by historical H1.
 
-**Reproduction** On MCP45HV51 with Wiper 0x42 and TCON 0xFF, successfully read Wiper, then read TCON and have the transport time out after the register command is acknowledged. Call readLastAddress() while degraded.
+**CLI scope.** With a late TCON timeout during a snapshot, the Arduino
+host test of `dump` and bare `raw` made a third callback and cached `0xFF`.
+`read` and `rregs` made two callbacks and retained `0x42`. In the ESP-IDF
+source, `dump` and bare `raw` call `readRegisters(true)`, which attempts
+the last-address read even when the snapshot fails. The `read` and `rregs`
+commands pass `false`. See Arduino
+`main.cpp:599–640,1487,2168–2174` and ESP-IDF
+`main.cpp:1107–1127,1651–1660,1781–1783`. The failed snapshot itself does
+not replace the caller's snapshot (`src/MCP45HVX1.cpp:622–633`).
 
-**Observed behavior** The device pointer has changed to TCON, but the driver retains its old known Wiper pointer. readLastAddress() returns OK with 0xFF and incorrectly caches that byte as Wiper. The ESP-IDF read diagnostic actually attempts a last-address read following a failed snapshot.
+**Fix and regression criteria.** Invalidate pointer knowledge when the
+destination of an attempted addressed read is uncertain, including raw
+`probe()` reads. Preserve the reported error. While the pointer is unknown,
+a valid receive-only frame may return its byte but must leave both caches and
+pending verification flags alone. Test that a validated addressed read
+restores correct attribution. The existing timeout injections in
+`test/test_basic.cpp:247–271` return before applying the command. Add a
+failure after selection to cover the missing case.
 
-**Recommended fix** Invalidate address-pointer knowledge on any addressed read whose destination cannot be proven. When a transaction or readback is ambiguous, keep the pointer unknown until another validated addressed transfer. Apply the same rule to tracked and raw reads. Keep receive-only data from updating a register cache unless the pointer is known.
+## 2. Passing the active configuration by reference breaks reinitialization
 
-**Regression test** Extend the fake transport to change its pointer before returning I2C_TIMEOUT. Verify that readLastAddress() returns the actual byte without changing the wrong cache or clearing register uncertainty. Also test a completed transfer with invalid MSB, and probe() failure.
+**Why low severity.** The driver loses its initialized state and reports
+`INVALID_CONFIG` before any bus access. The trigger requires the same
+instance's configuration reference. No direct use of this pattern was found
+in the checked-in examples. Ordinary reinitialization from a separate valid
+`Config` works.
 
-## 2. Reinitialization using the active configuration erases its own input
+[`getConfig()`](https://github.com/janhavelka/MCP45HVX1/blob/93ec952d76d9a2ace4d69caf83b9c728f0569383/include/MCP45HVX1/MCP45HVX1.h#L289-L290)
+returns `const Config&` to the stored configuration.
+[`begin(const Config&)`](https://github.com/janhavelka/MCP45HVX1/blob/93ec952d76d9a2ace4d69caf83b9c728f0569383/src/MCP45HVX1.cpp#L42-L111)
+assigns defaults to that storage before checking the input callbacks. When
+both references designate the same object, the check sees null callbacks.
 
-**Medium severity.** Passing the getter by reference reproduced a failed reinitialization and an uninitialized instance. A caller-owned copy avoids the alias. The failure is reported before I2C.
+**Reproduction.** Initialize at `0x3F` with 7-bit resolution, valid callbacks
+and startup writes disabled. Run each case from a successfully initialized
+instance.
 
-[`src/MCP45HVX1.cpp:42-98`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/src/MCP45HVX1.cpp#L42-L98) · [`include/MCP45HVX1/MCP45HVX1.h:151-169`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/include/MCP45HVX1/MCP45HVX1.h#L151-L169) · [`include/MCP45HVX1/MCP45HVX1.h:290`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/include/MCP45HVX1/MCP45HVX1.h#L290) · [`docs/MCP45HVX1_API_CONTRACT.md:183-188`](https://github.com/janhavelka/MCP45HVX1/blob/b75382635f59d1b017594d7b73960b9546eb7858/docs/MCP45HVX1_API_CONTRACT.md#L183-L188)
+| Input to the second call | Observed result |
+| --- | --- |
+| `dev.begin(dev.getConfig())` | `INVALID_CONFIG`, `UNINIT`, no reads or writes |
+| `const auto& saved = dev.getConfig()` followed by `dev.begin(saved)` | Same failure |
+| `auto saved = dev.getConfig()` followed by `dev.begin(saved)` | `OK`, two baseline reads at `0x3F`, no writes |
 
-**Reproduction** Successfully initialize with a valid Config, then call dev.begin(dev.getConfig()) to reinitialize with the same configuration.
-
-**Observed behavior** getConfig() returns a const reference to _config. begin() overwrites _config with defaults before reading the referenced input. It destroys its valid callbacks and returns INVALID_CONFIG, leaving the instance uninitialized even though the supplied configuration was valid.
-
-**Recommended fix** Copy the input configuration into a local value before resetting the instance, then validate and retain that value.
-
-**Regression test** Initialize with valid callbacks and non-default address/resolution, invoke begin(dev.getConfig()), and expect successful baseline reads with those same callbacks and settings.
+**Fix and regression criteria.** Copy the input before clearing internal
+state. Verify the direct and saved-reference calls behave like the value
+copy, retaining callbacks, context, address and resolution. Preserve the
+existing reset behavior for genuinely invalid configurations.
