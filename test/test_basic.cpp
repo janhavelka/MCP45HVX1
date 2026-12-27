@@ -11,7 +11,6 @@
 #include "Arduino.h"
 #include "Wire.h"
 
-SerialClass Serial;
 TwoWire Wire;
 
 #include "examples/common/I2cTransport.h"
@@ -339,7 +338,6 @@ Status startTestJob(Driver& dev, JobType type) {
 }  // namespace
 
 void setUp() {
-  setMillis(0);
   Wire = TwoWire{};
 }
 

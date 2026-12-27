@@ -1,5 +1,5 @@
 // Host behavior tests compile the actual IDF input loop and parsers extracted
-// by tools/test_contract_tools.py. SDK peripheral behavior is covered by HIL.
+// by tools/test_contract_tools.py. SDK peripheral behavior requires on-device testing.
 #include <cassert>
 #include <cerrno>
 #include <cctype>

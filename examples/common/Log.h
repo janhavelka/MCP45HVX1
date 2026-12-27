@@ -14,7 +14,7 @@
 
 // Compile-time validation
 #if LOG_LEVEL < 0 || LOG_LEVEL > 4
-#error "LOG_LEVEL must be 0-4 (0=off, 1=error, 2=info, 3=debug, 4=trace)"
+#error "LOG_LEVEL must be 0-4"
 #endif
 
 #ifndef LOG_SERIAL
@@ -63,7 +63,6 @@ inline const char* code(const char* sequence) {
 #define LOG_COLOR_RED    log_color::code("\033[31m")
 #define LOG_COLOR_GREEN  log_color::code("\033[32m")
 #define LOG_COLOR_YELLOW log_color::code("\033[33m")
-#define LOG_COLOR_BLUE   log_color::code("\033[34m")
 #define LOG_COLOR_MAGENTA log_color::code("\033[35m")
 #define LOG_COLOR_CYAN   log_color::code("\033[36m")
 #define LOG_COLOR_GRAY   log_color::code("\033[90m")
@@ -110,18 +109,6 @@ inline void log_begin(unsigned long baud = 115200) {
 #define LOGI(...) \
   do { \
     if (LOG_LEVEL >= 2) LOG_PRINT_WITH_TAG(LOG_COLOR_CYAN, "I", __VA_ARGS__); \
-  } while (0)
-
-/// @brief Log debug message (level >= 3)
-#define LOGD(...) \
-  do { \
-    if (LOG_LEVEL >= 3) LOG_PRINT_WITH_TAG(LOG_COLOR_BLUE, "D", __VA_ARGS__); \
-  } while (0)
-
-/// @brief Log trace message (level >= 4)
-#define LOGT(...) \
-  do { \
-    if (LOG_LEVEL >= 4) LOG_PRINT_WITH_TAG(LOG_COLOR_GRAY, "T", __VA_ARGS__); \
   } while (0)
 
 // Conditional verbose logging (runtime switch)

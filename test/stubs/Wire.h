@@ -24,20 +24,10 @@ public:
     _overflow = false;
     ++_beginTransmissionCalls;
   }
-  size_t write(uint8_t data) {
-    if (_txLen >= sizeof(_txBuf)) {
-      _overflow = true;
-      return 0;
-    }
-    _txBuf[_txLen++] = data;
-    return 1;
-  }
-  size_t write(const uint8_t* data, size_t len) {
-    size_t written = 0;
-    for (size_t i = 0; i < len && _txLen < sizeof(_txBuf); i++) {
-      _txBuf[_txLen++] = data[i];
-      written++;
-    }
+  size_t write(const uint8_t*, size_t len) {
+    const size_t remaining = I2C_BUFFER_LENGTH - _txLen;
+    const size_t written = len < remaining ? len : remaining;
+    _txLen += written;
     if (written != len) {
       _overflow = true;
     }
@@ -90,7 +80,6 @@ public:
     _requestFromOverride = len;
   }
   void _clearRequestFromOverride() { _requestFromOverrideEnabled = false; }
-  bool _overflowed() const { return _overflow; }
   bool lastStop() const { return _lastStop; }
   bool lastReadRepeatedStart() const { return _lastReadRepeatedStart; }
   uint8_t lastWriteAddress() const { return _addr; }
@@ -110,7 +99,6 @@ private:
   uint32_t _beginTransmissionCalls = 0;
   uint32_t _endTransmissionCalls = 0;
   uint32_t _requestFromCalls = 0;
-  uint8_t _txBuf[I2C_BUFFER_LENGTH] = {};
   size_t _txLen = 0;
   uint8_t _rxBuf[I2C_BUFFER_LENGTH] = {};
   size_t _rxLen = 0;

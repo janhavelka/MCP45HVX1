@@ -49,7 +49,6 @@ struct NativeBus {
   i2c_master_dev_handle_t device = nullptr;
   uint8_t deviceAddress = 0;
   i2c_master_dev_handle_t manual = nullptr;
-  uint32_t freqHz = I2C_FREQ_HZ;
 };
 
 NativeBus gBus;
@@ -102,7 +101,7 @@ esp_err_t addDevice(NativeBus& bus, uint8_t addr, i2c_master_dev_handle_t* out) 
   i2c_device_config_t dev = {};
   dev.dev_addr_length = I2C_ADDR_BIT_LEN_7;
   dev.device_address = addr;
-  dev.scl_speed_hz = bus.freqHz;
+  dev.scl_speed_hz = I2C_FREQ_HZ;
   return i2c_master_bus_add_device(bus.bus, &dev, out);
 }
 
@@ -132,7 +131,7 @@ esp_err_t ensureManualDevice(NativeBus& bus) {
   i2c_device_config_t dev = {};
   dev.dev_addr_length = I2C_ADDR_BIT_LEN_7;
   dev.device_address = I2C_DEVICE_ADDRESS_NOT_USED;
-  dev.scl_speed_hz = bus.freqHz;
+  dev.scl_speed_hz = I2C_FREQ_HZ;
   return i2c_master_bus_add_device(bus.bus, &dev, &bus.manual);
 }
 
@@ -961,33 +960,6 @@ void scanBus() {
       printf("  0x%02X\n", addr);
     }
   }
-}
-
-void printDrv() {
-  const MCP45HVX1::DeviceInfo info = gDev.getDeviceInfo();
-  MCP45HVX1::SettingsSnapshot s{};
-  (void)gDev.getSettings(s);
-  printf("state=%s initialized=%d online=%d addr=0x%02X variant=%s resolution=%u rab=%s nominal=%lu uncertain=%d dirty=%d ok=%lu fail=%lu consecutive=%u\n",
-         stateName(s.state), s.initialized ? 1 : 0,
-         gDev.isOnline() ? 1 : 0, info.i2cAddress, variantName(info.resolution),
-         static_cast<unsigned>(info.resolution), resistanceName(info.resistance),
-         static_cast<unsigned long>(info.nominalResistanceOhms),
-         hardwareStateUncertain(s) ? 1 : 0, gOutputStateUncertain ? 1 : 0,
-         static_cast<unsigned long>(s.totalSuccess),
-         static_cast<unsigned long>(s.totalFailures),
-         static_cast<unsigned>(s.consecutiveFailures));
-  printf("cache_known wiper=%d tcon=%d pointer=%d cached_wiper=0x%02X cached_tcon=0x%02X pointer=0x%02X\n",
-         s.cachedWiperKnown ? 1 : 0, s.cachedTconKnown ? 1 : 0,
-         s.addressPointerKnown ? 1 : 0, s.cachedWiper, s.cachedTcon, s.addressPointer);
-  printf("last_status=%s code=%u detail=%ld message=%s\n",
-         errName(s.lastError.code), static_cast<unsigned>(s.lastError.code),
-         static_cast<long>(s.lastError.detail),
-         s.lastError.msg != nullptr ? s.lastError.msg : "");
-  printf("last_uncertain=%s code=%u detail=%ld message=%s\n",
-         errName(s.hardwareStateUncertainError.code),
-         static_cast<unsigned>(s.hardwareStateUncertainError.code),
-         static_cast<long>(s.hardwareStateUncertainError.detail),
-         s.hardwareStateUncertainError.msg != nullptr ? s.hardwareStateUncertainError.msg : "");
 }
 
 void printStateLine() {

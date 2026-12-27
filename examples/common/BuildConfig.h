@@ -7,7 +7,7 @@
 
 #pragma once
 
-/// @brief Log level: 0=off, 1=error, 2=info, 3=debug, 4=trace
+/// @brief Tagged logs: 0=off, 1=errors, 2-4=errors, warnings and info. Verbose is separate.
 #ifndef LOG_LEVEL
 #define LOG_LEVEL 2
 #endif

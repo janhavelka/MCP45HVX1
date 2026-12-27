@@ -31,11 +31,9 @@ bool gGeneralCallArmed = false;
 bool gOutputStateUncertain = false;
 
 struct StressStats {
-  bool active = false;
   const char* testName = "";
   const char* mode = "";
   uint32_t startMs = 0;
-  uint32_t endMs = 0;
   uint32_t targetIterations = 0;
   uint32_t attempts = 0;
   uint32_t success = 0;
@@ -45,10 +43,7 @@ struct StressStats {
   uint32_t minAttemptUs = 0xFFFFFFFFUL;
   uint32_t maxAttemptUs = 0;
   uint64_t sumAttemptUs = 0;
-  bool hasFailure = false;
-  bool aborted = false;
   MCP45HVX1::Status firstError = MCP45HVX1::Status::Ok();
-  MCP45HVX1::Status lastError = MCP45HVX1::Status::Ok();
   MCP45HVX1::Status restoreStatus = MCP45HVX1::Status::Ok();
   bool outputChanging = false;
 };
@@ -109,21 +104,6 @@ bool parseU32(const char*& p, uint32_t maxValue, uint32_t& out) {
   }
   p = end;
   out = static_cast<uint32_t>(parsed);
-  return true;
-}
-
-bool parseFloat01(const char*& p, float& out) {
-  p = skipWs(p);
-  if (*p == '\0') {
-    return false;
-  }
-  char* end = nullptr;
-  const float parsed = strtof(p, &end);
-  if (end == p || parsed != parsed || parsed < 0.0f || parsed > 1.0f) {
-    return false;
-  }
-  p = end;
-  out = parsed;
   return true;
 }
 
@@ -487,7 +467,6 @@ void printStatus(const MCP45HVX1::Status& st) {
 }
 
 MCP45HVX1::Status beginDevice() {
-  gDev.end();
   MCP45HVX1::Status st = gDev.begin(gConfig);
   printStatus(st);
   if (st.ok()) {
@@ -1195,7 +1174,7 @@ void handleWiper(const char* args) {
         return;
       }
       fraction = percent / 100.0f;
-    } else if (!parseFloat01(p, fraction) || !noMoreArgs(p)) {
+    } else if (!parseFloatRange(p, 0.0f, 1.0f, fraction) || !noMoreArgs(p)) {
       LOGE("usage: wiper fraction <0.0..1.0>");
       return;
     }
@@ -1241,7 +1220,7 @@ void handleFraction(const char* args) {
     return;
   }
 
-  if (!parseFloat01(p, fraction) || !noMoreArgs(p)) {
+  if (!parseFloatRange(p, 0.0f, 1.0f, fraction) || !noMoreArgs(p)) {
     LOGE("usage: frac <0.0..1.0>");
     return;
   }
@@ -1756,7 +1735,6 @@ void runOutputSelfTest() {
   reportCheck("restore baseline", restore.ok(),
               restore.ok() ? "" : health_view::errName(restore.code));
   if (!restore.ok()) {
-    gOutputStateUncertain = true;
     LOG_SERIAL.printf("%s[FAIL]%s Restore failure is high severity; verify analog output before continuing.\n",
                       LOG_COLOR_RED,
                       LOG_COLOR_RESET);
@@ -1823,19 +1801,11 @@ MCP45HVX1::Status restoreSnapshot(const MCP45HVX1::RegisterSnapshot& snapshot) {
   return first;
 }
 
-uint32_t stressProgressStep(uint32_t total) {
-  if (total <= 10U) {
-    return 1U;
-  }
-  const uint32_t step = total / 10U;
-  return step == 0U ? 1U : step;
-}
-
 void printStressProgress(uint32_t completed, uint32_t total, uint32_t okCount, uint32_t failCount) {
   if (total == 0U) {
     return;
   }
-  const uint32_t step = stressProgressStep(total);
+  const uint32_t step = total < 10U ? 1U : total / 10U;
   if (completed < total && (completed % step) != 0U) {
     return;
   }
@@ -1859,25 +1829,13 @@ void resetStressStats(const char* testName,
                       const char* mode,
                       uint32_t iterations,
                       bool outputChanging) {
-  gStress.active = true;
+  gStress = StressStats{};
   gStress.testName = testName;
   gStress.mode = mode;
   gStress.startMs = millis();
-  gStress.endMs = 0;
   gStress.targetIterations = iterations;
-  gStress.attempts = 0;
-  gStress.success = 0;
-  gStress.errors = 0;
   gStress.successBefore = gDev.totalSuccess();
   gStress.failBefore = gDev.totalFailures();
-  gStress.minAttemptUs = 0xFFFFFFFFUL;
-  gStress.maxAttemptUs = 0;
-  gStress.sumAttemptUs = 0;
-  gStress.hasFailure = false;
-  gStress.aborted = false;
-  gStress.firstError = MCP45HVX1::Status::Ok();
-  gStress.lastError = MCP45HVX1::Status::Ok();
-  gStress.restoreStatus = MCP45HVX1::Status::Ok();
   gStress.outputChanging = outputChanging;
 }
 
@@ -1897,12 +1855,9 @@ void recordStressResult(const MCP45HVX1::Status& st,
   if (st.ok()) {
     gStress.success++;
   } else {
+    // Both stress modes stop on the first failure.
     gStress.errors++;
-    if (!gStress.hasFailure) {
-      gStress.firstError = st;
-      gStress.hasFailure = true;
-    }
-    gStress.lastError = st;
+    gStress.firstError = st;
   }
 
   if (gVerbose) {
@@ -1921,9 +1876,7 @@ void recordStressResult(const MCP45HVX1::Status& st,
 }
 
 void printStressSummary(uint32_t expectedAttempts) {
-  gStress.active = false;
-  gStress.endMs = millis();
-  const uint32_t durationMs = gStress.endMs - gStress.startMs;
+  const uint32_t durationMs = millis() - gStress.startMs;
   const uint32_t successDelta = gDev.totalSuccess() - gStress.successBefore;
   const uint32_t failDelta = gDev.totalFailures() - gStress.failBefore;
   const float successPct =
@@ -1987,27 +1940,20 @@ void printStressSummary(uint32_t expectedAttempts) {
   } else {
     LOG_SERIAL.printf("  Restore: %snot needed%s\n", LOG_COLOR_GRAY, LOG_COLOR_RESET);
   }
-  if (gStress.aborted) {
+  if (gStress.errors != 0U) {
     LOG_SERIAL.printf("  Result: %sFAIL%s (aborted on first error)\n",
                       LOG_COLOR_RED,
                       LOG_COLOR_RESET);
+    LOG_SERIAL.println("  First failure:");
+    printStatus(gStress.firstError);
   } else {
-    const bool passed = gStress.errors == 0U &&
-                        (!gStress.outputChanging || gStress.restoreStatus.ok());
+    const bool passed = !gStress.outputChanging || gStress.restoreStatus.ok();
     LOG_SERIAL.printf("  Result: %s%s%s\n",
                       LOG_COLOR_RESULT(passed),
                       passed ? "PASS" : "FAIL",
                       LOG_COLOR_RESET);
   }
 
-  if (gStress.hasFailure) {
-    LOG_SERIAL.println("  First failure:");
-    printStatus(gStress.firstError);
-    if (gStress.errors > 1U) {
-      LOG_SERIAL.println("  Last failure:");
-      printStatus(gStress.lastError);
-    }
-  }
   if (!gStress.restoreStatus.ok()) {
     LOG_SERIAL.println("  Restore failure:");
     printStatus(gStress.restoreStatus);
@@ -2048,7 +1994,6 @@ void runStress(const char* args, bool mixed) {
       recordStressResult(st, micros() - startUs, "probe", i + 1U);
       printStressProgress(gStress.attempts, expectedAttempts, gStress.success, gStress.errors);
       if (!st.ok()) {
-        gStress.aborted = true;
         break;
       }
 
@@ -2058,7 +2003,6 @@ void runStress(const char* args, bool mixed) {
       recordStressResult(st, micros() - startUs, "readWiper", i + 1U);
       printStressProgress(gStress.attempts, expectedAttempts, gStress.success, gStress.errors);
       if (!st.ok()) {
-        gStress.aborted = true;
         break;
       }
 
@@ -2067,7 +2011,6 @@ void runStress(const char* args, bool mixed) {
       recordStressResult(st, micros() - startUs, "readTCON", i + 1U);
       printStressProgress(gStress.attempts, expectedAttempts, gStress.success, gStress.errors);
       if (!st.ok()) {
-        gStress.aborted = true;
         break;
       }
     }
@@ -2099,7 +2042,6 @@ void runStress(const char* args, bool mixed) {
     recordStressResult(st, micros() - startUs, "writeWiper", i + 1U);
     printStressProgress(gStress.attempts, expectedAttempts, gStress.success, gStress.errors);
     if (!st.ok()) {
-      gStress.aborted = true;
       break;
     }
 
@@ -2112,15 +2054,11 @@ void runStress(const char* args, bool mixed) {
     recordStressResult(st, micros() - modeStartUs, "setMode", i + 1U);
     printStressProgress(gStress.attempts, expectedAttempts, gStress.success, gStress.errors);
     if (!st.ok()) {
-      gStress.aborted = true;
       break;
     }
   }
 
   gStress.restoreStatus = restoreSnapshot(original);
-  if (!gStress.restoreStatus.ok()) {
-    gOutputStateUncertain = true;
-  }
   printStressSummary(expectedAttempts);
 }
 

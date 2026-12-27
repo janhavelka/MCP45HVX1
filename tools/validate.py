@@ -11,12 +11,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-def run(cmd: list[str], required: bool = True) -> bool:
+def run(cmd: list[str]) -> None:
     print("+ " + " ".join(cmd))
     result = subprocess.run(cmd, cwd=ROOT)
-    if result.returncode != 0 and required:
+    if result.returncode != 0:
         raise SystemExit(result.returncode)
-    return result.returncode == 0
 
 
 def platformio_command() -> list[str] | None:

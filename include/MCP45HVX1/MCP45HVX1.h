@@ -584,7 +584,6 @@ private:
                           uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteRaw(uint8_t addr, const uint8_t* buf, size_t len);
   Status _i2cWriteTracked(uint8_t addr, const uint8_t* buf, size_t len);
-  Status _busResetTracked();
 
   // Register helpers
   Status _readRegisterRaw(uint8_t reg, uint8_t& value);
@@ -599,28 +598,22 @@ private:
     Terminal terminal = Terminal::A;
     bool terminalEnabled = false;
     uint8_t target = 0;
-    uint8_t temp = 0;
-    uint8_t phase = 0;
     uint8_t remainingSteps = 0;
-    cmd::Command stepCommand = cmd::Command::Increment;
     bool recoverStartedOffline = false;
   };
 
   // Poll-job helpers
-  Status _startJob(JobType type, bool outputChanging, uint8_t instructionsPlanned,
-                   bool allowOffline = false);
-  Status _startStepJob(JobType type, cmd::Command command, uint8_t steps);
+  Status _startJob(JobType type, bool outputChanging, uint8_t instructionsPlanned);
+  Status _startStepJob(JobType type, uint8_t steps);
   Status _pollJobOneInstruction();
   bool _jobRunsSingleInstructionPerPoll() const;
   void _completeJob(const Status& st);
-  void _resetJob();
   Status _jobBusyStatus() const;
 
   // Validation and state helpers
   static bool _isValidAddress(uint8_t address);
   static bool _isValidResistanceOption(ResistanceOption option);
   static bool _isValidRegister(uint8_t reg);
-  static bool _isWritableRegister(uint8_t reg);
   static bool _isValidWiperCode(uint8_t code, Resolution resolution);
   static Status _presenceReadFailureStatus(const Status& st);
   static uint8_t _terminalMask(Terminal terminal);

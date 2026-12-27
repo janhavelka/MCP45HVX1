@@ -57,8 +57,7 @@ MODE_ALIASES = {
 
 def check_argument_contract(text: str, label: str, command_var: str, mode_parser: str) -> None:
     handler = function_body(text, "handleCommand", label)
-    # Both examples use an if/else chain. Bound each branch by balanced braces,
-    # checking the guard before its first action rather than searching the file.
+    # Each no-argument command branch must start with a requireNoArgs() guard.
     code = strip_non_code(handler)
     guarded: set[str] = set()
     branch_re = re.compile(r"\bif\s*\((?P<condition>.*?)\)\s*\{", re.DOTALL)
