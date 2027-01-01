@@ -62,7 +62,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   parts in `examples/common/testkit/`. Every command ends with one line that has
   code, detail and effect, a program can send requests with a checksum, and a long
   command does not block the input. After a write it reads both registers and says
-  `verified=yes` only if they have the wanted values. The driver code `BUSY` is shown
+  `verified=yes` only if they have the wanted values. Before a write it reads them too:
+  if the chip does not have the last known values, it may have restarted with all
+  terminals connected. Then nothing is written and the end says `REGISTER_MISMATCH`.
+  The next command works again. The driver code `BUSY` is shown
   as `DRIVER_BUSY`, because `BUSY` means that another command runs.
 - The hardware test runner is new: `tools/run_mcp45hvx1_hil.py`, a table of cases on
   the shared runner in `tools/testkit/`. It sends the commands of the console on both
@@ -99,7 +102,8 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   low for less than the 1300 ns of Fast mode at 400 kHz.
 - The Arduino monitor uses DTR on the ESP32-S2, whose console needs it.
 - The version shows the full commit hash, also on ESP-IDF, and `unknown` instead of
-  `clean` when Git fails.
+  `clean` when Git fails. Both are `unknown` if the library lies inside of another
+  repository.
 - One read that differs from the last known value, or an answer that is not
   valid for its register, ends the trust in both registers. Before, the other
   cached value stayed valid after a restart of the chip.
@@ -129,7 +133,7 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   `cmd::REG_TCON0` for the two implemented register addresses.
 - Completed prompts, historical audit reports and unused example and test
   helpers. Hardware evidence remains in the validation record.
-- Console commands `?` and `ver` (use `help`, `version`), `verbose`, `errata` (see
+- Console commands `?` (use `help`), `verbose`, `errata` (see
   the [device reference](docs/DEVICE_REFERENCE.md)), `zero`, `mid`, `max` (use
   `wiper zero`, `wiper mid`, `wiper max`), `wiper percent`, `wiper fraction` (use
   `frac`), `frac` without a value (use `read`), `tcon default` (use `defaults` or

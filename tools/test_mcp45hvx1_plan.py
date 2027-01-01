@@ -1,11 +1,19 @@
 """Tests the plan of run_mcp45hvx1_hil.py on this PC, against the shipped console with a model of the chip. Needs g++ (or CXX).
 Usage: python tools/test_mcp45hvx1_plan.py [part of a name ...], or --program FILE to build only the program."""
+import contextlib
+import io
+import os
 import sys
+import tempfile
 from pathlib import Path
 
-from testkit.plan_test import SETTINGS, Run, main
+from run_mcp45hvx1_hil import plan
+from testkit import cli, ports
+from testkit.files import read_json
+from testkit.plan_test import SETTINGS, Run, is_back, lines_of, main
 
 ROOT = Path(__file__).resolve().parents[1]
+SCRIPT, BENCH = "tools/run_mcp45hvx1_hil.py", "docs/hil/bench.example.json"
 CONSOLE, MODEL, BUS, PROGRAM = "examples/common/Mcp45hvx1Console.cpp", "test/FakeMcp45hvx1.h", "test/test_console/ModelBoard.h", "test/hil/program.cpp"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"         # of program.cpp
 KEPT = (SETTINGS,)
@@ -30,9 +38,26 @@ def lost(frame, heard):
 
 def line(code):
     """What the serial line of the ESP32 does."""
-    return dict(file=PROGRAM, old="testkit::ProgramPort port;", new=f"struct : testkit::ProgramPort {{ {code} }} port;")
+    return dict(file=PROGRAM, old="  ListeningPort port;", new=f"  struct : ListeningPort {{ {code} }} port;")
 
 
+def typed(text):
+    """Somebody has typed this before the run."""
+    return line(f'int read() override {{ static const char* typed = "{text}"; return *typed ? *typed++ : ListeningPort::read(); }}')
+
+
+def only(case):
+    """Options for a run with this case alone. The runner calls the others SKIPPED."""
+    return ("--allow-setting", "--allow-load", "--allow-bus", *(x for other in CASES if other != case for x in ("--skip", other)))
+
+
+def restart(command, number, case, options=None):
+    """The chip starts again when the console gets this command for the n-th time."""
+    return Run(f"the chip starts again at {command}, number {number}" + " of a run that only reads" * (options is not None), found_by=case,
+               options=only(case) if options is None else options, arguments=(SETTINGS, "one chip", command, str(number), "restart"))
+
+
+CASES = [case["id"] for case in plan(read_json(ROOT / BENCH))["cases"]]
 OTHERS = dict(other_devices=[{"addr": f"0x3{digit}", "name": "another MCP45HVX1", "general_call_ok": True} for digit in "DEF"])
 FOUR = "wire.chips = {{0x3D, 0x7F}, {0x3E, 0xFF}, {0x3F, 0x7F}};\n  wire.chips.insert(wire.chips.begin(), {ADDRESS, 0xFF});"
 HV31 = dict(probe=dict(addr="0x3C", variant="hv31"))
@@ -47,7 +72,8 @@ RUNS = [
     Run("the other chips stay as they are without --allow-bus", PROGRAM, ONE, FOUR, bench=OTHERS, options=("--allow-setting", "--allow-load"), arguments=KEPT),
     Run("the output stays as it is without --allow-load", **chip('if (chip.wiper != 0x21 || chip.tcon != 0xFD || n) std::fprintf(stderr, "the output has changed\\n");'),
         options=("--allow-setting", "--allow-bus"), arguments=KEPT),
-    Run("a half typed wiper max confirm waits", **line('int read() override { static const char* typed = "wiper max confirm"; return *typed ? *typed++ : ProgramPort::read(); }'), arguments=KEPT),
+    Run("a half typed wiper max confirm waits", **typed("wiper max confirm"), arguments=KEPT),
+    Run("somebody has changed what the driver knows and the next init", **typed(r"invalidate\naddr 0x3E\nvariant hv31\nrab 50k\n"), arguments=KEPT),
     # ---------------------------------------------------------------- another chip than the plan thinks
     Run("an MCP45HV31 in the socket of an MCP45HV51", PROGRAM, CHIPS, "IS_HV51 = false, IS_BUILT_FOR_HV51 = true;", "wiper"),
     Run("an MCP45HV51 in the socket of an MCP45HV31", PROGRAM, CHIPS, "IS_HV51 = true, IS_BUILT_FOR_HV51 = false;", "steps", bench=HV31),
@@ -79,24 +105,36 @@ RUNS = [
     Run("no answer to a General Call", MODEL, "(addr != 0x00 && chip.address != addr)", "chip.address != addr", "general_call"),
     Run("the chip starts again during stress", **chip("if (chip.wiper == 85 && chip.tcon == OPEN && ++n == 100) chip.restart();"), found_by="long", is_short=True, arguments=KEPT),
     Run("the chip starts again at the end of a cycle", **chip("if (chip.wiper == 230 && chip.tcon == OPEN && ++n == 207) chip.restart();"), found_by="long", is_short=True, arguments=KEPT),
+    *(restart("wiper", n, "wiper") for n in range(1, 19)), restart("read", 1, "wiper"), *(restart("tcon", n, "terminals") for n in range(1, 19)),
+    *(restart(command, 1, case) for command, case in (
+        ("wiper 42 confirm", "wiper"), ("frac 1 confirm", "wiper"), ("inc 70 confirm", "steps"), ("dec 2 confirm", "steps"), ("wreg 0 0x2A confirm", "registers"), ("send 04005504080840f8 confirm", "registers"),
+        ("term a on confirm", "terminals"), ("selftest output confirm", "selftest"), ("stress mix 100000 confirm", "cancel_mix"), ("gc wiper 42 confirm", "general_call"), ("gc inc confirm", "general_call"))),
+    *(restart(command, n, case, options=()) for command, n, case in (
+        ("config", 1, "start"), ("scan", 1, "end"), ("read", 1, "read"), ("wiper", 1, "read"), ("tcon", 1, "read"), ("recover", 2, "read"), ("selftest", 1, "read"), ("stress 100000", 1, "cancel"), ("reg 5", 1, "end"))),
     Run("nothing can be put back", BUS, "    if (isDead) return result(Status::Error(Err::I2C_ERROR", "    if (isDead || (wire_.chips[0].wiper == 42 && !rxSize)) return result(Status::Error(Err::I2C_ERROR", "restore"),
     Run("a transfer takes 6 s", **chip("if (chip.wiper == 85 && ++n == 9) std::this_thread::sleep_for(std::chrono::seconds(6));"), found_by="no_done"),
     # ---------------------------------------------------------------- one transfer is lost, before or after the chip has taken it
     *(Run(f"{name} is lost {when} it takes effect", **lost(frame, heard), found_by=case, is_short=True, arguments=KEPT)
       for when, heard in (("before", 0), ("after", 64)) for name, frame, case in (
           ("the first off", "0x40, 0xF8", "off"), ("a wiper write", "0x00, 42", "wiper"), ("a step", "0x08, 0x08", "steps"), ("a terminal write", "0x40, 0xFB", "terminals"),
-          ("the first old wiper value that goes back", "0x00, 0x21", "off"), ("the first old TCON value that goes back", "0x40, 0xFD", "off"),
+          ("the first old wiper value that goes back", "0x40, 0xF8, 0x00, 0x21", "off"), ("the first old TCON value that goes back", "0x40, 0xFD", "off"),
           ("a write of the self-test", "0x04, 0x40, 0xF8, 0x00, 42, 0x08", "selftest"), ("a write of stress mix", "0x40, 0xF8, 0x00, 70", "cancel_mix"), ("a General Call", "0xC0, 0xF9", "general_call"))),
+    Run("a transfer is lost while the self-test puts back", **lost("0x40, 0xF8, 0x00, 0x21", 64), found_by="selftest", options=only("selftest"), arguments=KEPT),
+    Run("one init is lost", found_by="driver", is_short=True, arguments=(SETTINGS, "one chip", "init", "1", "lose")),
     # ---------------------------------------------------------------- the ESP32 or the line does something wrong
     Run("the ESP32 starts again", PROGRAM, "  port.run([&] {\n    console.poll();", """  while (bus.transfers < 900) console.poll();
   Mcp45hvx1Console second({port, bus, console.board.commit, "clean", ADDRESS, console.board.resolution});
   second.start();
   port.run([&] {
     second.poll();""", "restart"),
+    # the second byte of a record. Without the end of its line the runner waits for the record and says no_done
     Run("a byte is lost", **line("""size_t sent = 0;
+    bool isLost = false;
     size_t write(const char* data, size_t size) override {
-      const bool loses = sent < 60000 && (sent += size) >= 60000;
-      return ProgramPort::write(data, size - loses) + loses;
+      sent += size;
+      if (isLost || sent < 60000 || *data != '@') return ProgramPort::write(data, size);
+      isLost = true;
+      return ProgramPort::write(data, 1) + ProgramPort::write(data + 2, size - 2) + 1;
     }"""), found_by="stream"),
     Run("the firmware is from another commit", PROGRAM, '"0123456789abcdef', '"1123456789abcdef', "identity"),
     # ---------------------------------------------------------------- what happens after the answer to a command
@@ -110,8 +148,51 @@ RUNS = [
     Run("runner killed while it only reads", stop=("release", "selftest"), arguments=KEPT),
 ]
 
+OPTIONS = ("--full", "--soak-cycles", "2")
+
+
+def on_one_console(program, folder):
+    """Nobody starts the ESP32 again, so the driver still knows its counters and its last error. Somebody types read, and its transfer is lost.
+    Then the whole plan two times. Returns what is wrong."""
+    boards, settings = [], folder / "settings.txt"
+
+    class Board(ports.ProgramPort):
+        def open(self):
+            if not self.link and super().open():
+                self.link.write(b"read\n")
+            return bool(self.link)
+
+        def close(self):
+            """The console goes on."""
+
+    def same_board(*how):
+        boards[:] = boards or [Board(*how)]
+        _, boards[0].person, boards[0].interrupts, boards[0].note = how
+        return boards[0]
+
+    cli.ProgramPort = same_board
+    os.environ.update(HOME=str(folder), USERPROFILE=str(folder))        # the claim of the board lies there
+    for name in ("first", "second"):
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            code = cli.main(dict(normal=plan), ROOT / SCRIPT, ["--bench", str(ROOT / BENCH), "--framework", "arduino", "--expect-commit", COMMIT, "--out", str(folder / "out"), *OPTIONS,
+                                                              "--program", program, str(settings), "one chip", "read", "1", "lose"])
+        if code or not is_back(lines_of(settings)):
+            break
+    boards[0].link.close()
+    return f"{name} run: exit code {code}, settings {lines_of(settings)[:1]} and now {lines_of(settings)[-1:]}\n{said.getvalue()[-3000:]}" * bool(code or not is_back(lines_of(settings)))
+
+
 if __name__ == "__main__":
-    sys.exit(main(ROOT, "tools/run_mcp45hvx1_hil.py", "docs/hil/bench.example.json", RUNS, COMMIT, options=("--full", "--soak-cycles", "2"),
-                  sources=["src/MCP45HVX1.cpp", "examples/common/testkit/testkit_console.cpp", CONSOLE, PROGRAM],
-                  flags=["-std=c++17", "-O1", "-Wall", "-Wextra", "-Iinclude", "-Iexamples", "-Iexamples/common/testkit"],
-                  never_sent=["command color <on|off>", "command defaults -"], args=sys.argv[1:]))
+    def programs(*args):
+        return main(ROOT, SCRIPT, BENCH, RUNS, COMMIT, options=OPTIONS, never_sent=["command color <on|off>", "command defaults -"], args=list(args),
+                    sources=["src/MCP45HVX1.cpp", "examples/common/testkit/testkit_console.cpp", CONSOLE, PROGRAM],
+                    flags=["-std=c++17", "-O1", "-Wall", "-Wextra", "-Iinclude", "-Iexamples", "-Iexamples/common/testkit"])
+
+    bad = programs(*sys.argv[1:])
+    if not sys.argv[1:]:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as name:
+            programs("--program", f"{name}/console.exe")
+            wrong = on_one_console(f"{name}/console.exe", Path(name))
+        print(f"{'BAD ' if wrong else 'good'} a lost transfer, then two runs on one console {wrong}")
+        bad = bad or bool(wrong)
+    sys.exit(bad)

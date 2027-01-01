@@ -172,6 +172,7 @@ class VersionScriptTests(unittest.TestCase):
         commit = self.git("rev-parse", "HEAD")
         self.assertEqual(len(commit), 40)
         self.assertEqual(info(self.root), (commit, "clean"))
+        self.assertEqual(info(self.root / "scripts"), ("unknown", "unknown"))  # a library inside of another repository
         self.header.write_text("changed\n", encoding="utf-8")
         self.assertEqual(info(self.root), (commit, "dirty"))
         (self.root / ".git/index").write_bytes(b"damaged")  # git status fails and prints nothing

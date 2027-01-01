@@ -194,8 +194,14 @@ with `variant hv31` and `init`, or in `BoardConfig.h`, before the first write.
 Every command that can change the output needs `confirm` at its end. The General
 Call needs it too, because other devices take it, and on affected silicon also a
 chip that it is not meant for (errata DS80000649B). `off` opens A, W and B, never
-asks and works in every state, also without a started driver. Measure the output:
-the console only sees registers.
+asks and works in every state, also without a started driver: then it goes to the chip of
+the last good start, or to the address of the board if an MCP45HVX1 answers there.
+Measure the output: the console only sees registers.
+
+A command that would change or test the chip first reads both registers. If the driver
+knows another value, the chip may have restarted, and then all terminals are connected.
+So it shows both values, writes nothing and ends with `REGISTER_MISMATCH`. The next
+command works. `set` and `off` do not ask for the old values.
 
 ### Console commands
 

@@ -198,7 +198,7 @@ Inject faults using safe loads and record raw logs:
 | Bus error after write attempt | Original status preserved; hardware uncertainty set | Pending |
 | Device unplug/replug | OFFLINE/DEGRADED label, and a later good read or `recover()` sets READY | Pending |
 | Bus reset callback OK | Does not claim READY until a tracked read or `recover()` succeeds | Pending |
-| A write that is cut off, then `busrecover` | Nine ones after a Start do not complete the write: both registers keep their values | Pending |
+| A write that is cut off, then `busrecover` | Nine ones after a Start do not complete the write: both registers keep their values. ESP-IDF itself may send nine clocks without a Start after a hardware timeout, also under Arduino, and they can end the write with ones. So another wiper place after it is no fault of the board | Pending |
 
 Record the injected electrical fault separately from its software status. A transfer
 of the example callbacks never gives `I2C_NACK_ADDR`, because the frameworks do not

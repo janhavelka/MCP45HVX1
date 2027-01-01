@@ -58,6 +58,11 @@ An own adapter may use `Err::I2C_NACK_ADDR` and `Err::I2C_NACK_DATA` for a
 transfer only if it can tell the phase. `Err::BUSY` means that nothing was
 sent, so never return it for a transfer that was started.
 
+After a hardware timeout ESP-IDF itself may free the bus with nine clocks and no
+Start before them, also under Arduino. They can end a write that was cut off with
+ones, so the wiper can be at another place after a timeout. That is no fault of the
+board. The driver counts the register as unproven until it is read or written again.
+
 ## What Is Not Proven
 
 CI proves that the example compiles. No recorded hardware run has used the

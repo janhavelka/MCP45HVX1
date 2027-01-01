@@ -65,6 +65,13 @@ const Lines WRITES = {"wiper 100 confirm",  "wiper max confirm",   "frac 0.25 co
                       "stress mix 3 confirm", "selftest output confirm"};
 bool isTest(const std::string& line) { return starts(line, "stress") || starts(line, "selftest"); }
 
+/// Writes to the chip or to any other device from this frame on.
+size_t writes(const Bench& b, size_t first) {
+  size_t count = 0;
+  for (size_t i = first; i < b.wire.frames.size(); ++i) count += !b.wire.frames[i].asked;
+  return count;
+}
+
 /// Runs the line on a new bench again and again. prepare(bench, n) makes the fault at transfer n, check(text, bench, n) looks at
 /// the end. Both start at 1, and the last n is the first one that the line does not reach.
 template <class Prepare, class Check>
@@ -163,13 +170,14 @@ void test_a_test_puts_everything_back_after_a_failed_step() {
               if (b.chip().tcon != OPEN && b.chip().wiper != 0x21) wrong += " connected after " + std::to_string(b.bus.transfers);
               if (b.bus.transfers <= lost || (heard == WRONG && !b.bus.isAnswerFlipped)) return;
               if (f.asked) isProven |= f.sent == std::vector<uint8_t>{0x0C} && b.chip().wiper == 0x21;
-              else if (f.sent == std::vector<uint8_t>{0x00, 0x21}) isProven = false;
+              else if (f.sent == std::vector<uint8_t>{0x40, OPEN, 0x00, 0x21}) isProven = false;
               else if (f.sent != std::vector<uint8_t>{0x40, OPEN} && !(isProven && f.sent == std::vector<uint8_t>{0x40, 0xFD})) wrong += " " + std::to_string(b.bus.transfers);
             };
           },
           [&](const std::string& text, Bench& b, size_t n) {
-            if (heard == WRONG && (n == 1 || !b.bus.isAnswerFlipped)) return wrong.clear();  // the first one says what is old
+            if (heard == WRONG && !b.bus.isAnswerFlipped) return wrong.clear();
             ++faults;
+            TEST_ASSERT_EQUAL_MESSAGE(0, b.chip().connectedMoves, text.c_str());
             TEST_ASSERT_TRUE_MESSAGE(b.isAt(0x21, 0xFD), text.c_str());
             TEST_ASSERT_EQUAL_STRING_MESSAGE("", wrong.c_str(), text.c_str());
             HAS(text, heard == WRONG ? "REGISTER_MISMATCH" : "I2C_TIMEOUT");
@@ -212,9 +220,11 @@ void test_a_stop_at_any_time_puts_everything_back() {
       b.rig.onQuiet = [&] {
         if (++looks == stopAt) b.rig.type("cancel\n");
       };
+      const size_t start = b.wire.frames.size();
       const std::string text = b.rig.say(line);
       TEST_ASSERT_TRUE_MESSAGE(b.isAt(0x21, 0xFD), text.c_str());
-      HAS(text, "restored=yes");
+      if (stopAt > 1) HAS(text, "restored=yes");
+      else TEST_ASSERT_EQUAL_MESSAGE(0, writes(b, start), text.c_str());  // a test looks for a stop before it changes anything
       if (!has(text, "stopped=")) {
         TEST_ASSERT_GREATER_THAN_INT(4, stopAt);
         break;
@@ -261,11 +271,72 @@ void test_a_restart_of_the_chip_is_visible() {
   const std::string text = b.rig.say("stress 100");
   HAS(text, "REGISTER_MISMATCH");
   HAS_NOT(text, "failed=0");
+  HAS(b.rig.say("status"), "unproven: yes");
 
   b.chip().wiper = 0x21;
   b.chip().restart();
   HAS(b.rig.say("config"), "wiper: 127");
   HAS(b.rig.say("config"), "tcon: 0xff");
+}
+
+/// After a restart all terminals are connected, and nobody knows it yet. A command that would change the chip or test it shows
+/// what is there, writes nothing and ends the trust in what the driver remembers. The next one works.
+void test_nothing_builds_on_values_that_nobody_wrote() {
+  Lines lines = {"stress 3", "selftest"};
+  for (const std::string& line : WRITES) {
+    if (line != "off" && !starts(line, "set ")) lines.push_back(line);  // they only write, whatever was there
+  }
+  for (const std::string& line : lines) {
+    forEachTransfer(
+        line,
+        [](Bench& b, size_t n) {
+          b.bus.beforeTransfer = [&b, at = b.started + n](size_t number) {
+            if (number == at) b.chip().restart(), b.wire.frames.clear();
+          };
+        },
+        [&](const std::string& text, Bench& b, size_t n) {
+          if (n > 2) return;  // the first two read both registers
+          HAS(text, "REGISTER_MISMATCH");
+          HAS(text, "effect=none");
+          HAS(text, "Nothing was written, the chip may have restarted");
+          HAS(text, n == 1 ? "wiper: 127" : "wiper: 33");
+          HAS(text, "tcon: 0xff");
+          TEST_ASSERT_EQUAL_MESSAGE(0, writes(b, 0), text.c_str());
+          TEST_ASSERT_TRUE(b.isAt(0x7F, 0xFF) && !b.chip().connectedMoves);
+          HAS(b.rig.say("status"), "unproven: yes");
+          HAS(b.rig.say(line), "OK (0)");
+        });
+  }
+  for (const char* const line : {"set 9 0xFF confirm", "set 127 0xFB confirm"}) {  // only one of the registers changes
+    Bench b;
+    b.rig.say(line);
+    b.chip().restart();
+    HAS(b.rig.say("inc 1 confirm"), "the chip may have restarted");
+  }
+  Bench b;  // nothing is known, so nothing can differ
+  b.rig.say("invalidate");
+  b.chip().restart();
+  HAS(b.rig.say("wiper 5 confirm"), "verified=yes");
+}
+
+/// set and the restore of the tests: also if the chip starts again before any transfer, or if it acknowledges one and does
+/// nothing, the wiper never moves with connected terminals.
+void test_set_moves_the_wiper_only_with_open_terminals() {
+  for (const bool restarts : {true, false}) {
+    forEachTransfer(
+        "set 9 0xFD confirm",
+        [&](Bench& b, size_t n) {
+          const size_t at = b.started + n;
+          if (!restarts) b.bus.ignoreAt = at;
+          else b.bus.beforeTransfer = [&b, at](size_t number) {
+            if (number == at) b.chip().restart();
+          };
+        },
+        [&](const std::string& text, Bench& b, size_t n) {
+          TEST_ASSERT_EQUAL_MESSAGE(0, b.chip().connectedMoves, text.c_str());
+          if (n > 1 || !restarts) HAS_NOT(text, "verified=yes");
+        });
+  }
 }
 
 /// Each sample writes other values than those after power on and looks for them again in the next one. Directly before a
@@ -280,9 +351,9 @@ void test_mixed_stress_sees_a_restart() {
         };
       },
       [](const std::string& text, Bench& b, size_t n) {
-        HAS(text, "restored=yes");
-        if (n > 2) TEST_ASSERT_TRUE_MESSAGE(b.isAt(0x21, 0xFD), text.c_str());  // the first two read what has to come back
-        if (n > 1 && n <= START + 4 * SAMPLE && (n <= START || (n - START) % SAMPLE != WRITE)) HAS(text, "MISMATCH");
+        if (n > 2) HAS(text, "restored=yes");  // the first two only look at the chip
+        if (n > 2) TEST_ASSERT_TRUE_MESSAGE(b.isAt(0x21, 0xFD), text.c_str());
+        if (n <= START + 4 * SAMPLE && (n <= START || (n - START) % SAMPLE != WRITE)) HAS(text, "MISMATCH");
       });
 }
 
@@ -331,11 +402,33 @@ void test_off_works_in_every_state() {
     expectOff(b, "without a started driver");
   }
   {
-    Bench b;  // the init of another address has failed
+    Bench b;  // the init at another address has failed
     b.rig.say("addr 0x3E");
     HAS(b.rig.say("init"), "[E] init: ");
     HAS(b.rig.say("status"), "UNINIT");
     expectOff(b, "after a failed init");
+  }
+  {
+    Bench b;  // another kind of device answers at the new address
+    b.wire.chips.push_back({0x3D, 0xFF});
+    b.wire.chips[1].other = 0x43;
+    HAS(b.rig.say("set 100 0xFF confirm"), "verified=yes");
+    b.rig.say("addr 0x3D");
+    HAS(b.rig.say("init"), "REGISTER_MISMATCH");
+    expectOff(b, "after an init at another device");
+    TEST_ASSERT_TRUE(b.wire.frames.back().address == 0x3C);
+  }
+  {
+    Bench b;  // the last good init was at another chip than the first one. Nothing stands before the write that opens it
+    b.wire.chips.push_back({0x3D, 0xFF});
+    b.rig.say("addr 0x3D");
+    HAS(b.rig.say("init"), "[I] init: OK");
+    b.rig.say("addr 0x3E");
+    HAS(b.rig.say("init"), "[E] init: ");
+    b.wire.frames.clear();
+    HAS(b.rig.say("off"), "verified=yes");
+    TEST_ASSERT_TRUE(b.wire.frames[0].address == 0x3D && !b.wire.frames[0].asked);
+    TEST_ASSERT_TRUE(b.wire.chips[1].tcon == OPEN && b.isAt(0x21, 0xFD));
   }
   for (const std::string line : {"stress 1000", "stress mix 1000 confirm", "selftest output confirm"}) {
     Bench b;
@@ -344,17 +437,29 @@ void test_off_works_in_every_state() {
     expectOff(b, "after a test that it has ended");
   }
 }
+/// No start was good yet, and another kind of device has the address of the board.
+void test_off_writes_to_no_other_kind_of_device() {
+  for (const int answer : {0x43, 0x00, 0xFF}) {
+    Bench b({true, true});
+    b.chip().other = answer;
+    b.bus.isDead = false;
+    for (const char* const line : {"off", "init", "off"}) HAS(b.rig.say(line), "REGISTER_MISMATCH");
+    HAS(b.rig.say("off"), "effect=none");
+    TEST_ASSERT_EQUAL(0, writes(b, 0));
+  }
+}
 /// It says so when the terminals may still be connected.
 void test_off_tells_a_lost_transfer() {
   for (const bool isStarted : {true, false}) {
-    for (const size_t n : {1U, 2U}) {
+    for (const size_t n : {0U, 1U, 2U}) {  // 0: before the first good start it looks who is there
+      if (isStarted && !n) continue;
       Bench b({true, !isStarted});
       b.bus.isDead = false;
-      b.lose(n - 1, 0);
+      b.lose(isStarted ? n - 1 : n, 0);
       const std::string text = b.rig.say("off");
       HAS(text, "I2C_TIMEOUT");
       HAS_NOT(text, "verified=yes");
-      HAS(text, n == 1 ? "effect=unknown" : "effect=changed");
+      HAS(text, n == 0 ? "effect=none" : n == 1 ? "effect=unknown" : "effect=changed");
       expectOff(b, "again");
     }
   }
@@ -460,8 +565,11 @@ int main(int argc, char** argv) {
   RUN_TEST(test_reading_writes_nothing);
   RUN_TEST(test_the_self_test_notices_each_wrong_answer);
   RUN_TEST(test_a_restart_of_the_chip_is_visible);
+  RUN_TEST(test_nothing_builds_on_values_that_nobody_wrote);
+  RUN_TEST(test_set_moves_the_wiper_only_with_open_terminals);
   RUN_TEST(test_mixed_stress_sees_a_restart);
   RUN_TEST(test_off_works_in_every_state);
+  RUN_TEST(test_off_writes_to_no_other_kind_of_device);
   RUN_TEST(test_off_tells_a_lost_transfer);
   RUN_TEST(test_addr_and_variant_change_only_the_next_init);
   RUN_TEST(test_refused_lines_write_nothing);

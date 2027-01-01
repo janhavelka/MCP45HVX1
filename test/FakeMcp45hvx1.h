@@ -15,6 +15,8 @@ struct FakeChip {
   uint8_t tcon;
   uint8_t pointer;
   bool isPowered = true;
+  int other = -1;          // Not -1: another kind of device. It takes every byte and always answers this one.
+  int connectedMoves = 0;  // How often a command moved the wiper while A, W or B was connected.
 
   FakeChip(uint8_t itsAddress, uint8_t itsMax) : address(itsAddress), max(itsMax) { restart(); }
 
@@ -29,6 +31,7 @@ struct FakeChip {
   // byte before it can change a register.
   size_t write(const uint8_t* data, size_t size) {
     for (size_t i = 0; i < size; ++i) {
+      const uint8_t old = wiper;
       switch (data[i] & 0xFC) {
         case 0x00:
         case 0x40:
@@ -55,6 +58,8 @@ struct FakeChip {
         default:
           return i;
       }
+      // TCON F8h alone opens all three. A shutdown (bit 3 at 0) connects W to B.
+      if (wiper != old && tcon != 0xF8) ++connectedMoves;
     }
     return size;
   }
@@ -129,6 +134,10 @@ struct FakeWire {
     for (FakeChip& chip : wire.chips) {
       if (!chip.isPowered || (addr != 0x00 && chip.address != addr)) continue;
       found = true;
+      if (chip.other >= 0) {
+        for (size_t i = 0; i < asked && !fail; ++i) rx[i] = static_cast<uint8_t>(chip.other);
+        continue;
+      }
       const size_t ack = addr == 0x00 ? chip.generalCall(data, size) : chip.write(data, size);
       if (ack != size) return Status::Error(Err::I2C_NACK_DATA, "Command rejected", static_cast<int32_t>(ack));
       const uint8_t value = chip.pointer == 0x04 ? chip.tcon : chip.wiper;

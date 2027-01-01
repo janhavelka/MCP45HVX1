@@ -17,6 +17,7 @@ class ModelBus final : public testkit::I2cBus {
     ++wire_.clock;
     if (beforeTransfer) beforeTransfer(number);
     if (isDead) return result(Status::Error(Err::I2C_ERROR, ""));
+    if (number == ignoreAt) return result(Status::Ok());
     std::vector<uint8_t> sent(tx, tx + txSize);
     if (number == flipAt && !rxSize && flipByte < txSize) sent[flipByte] ^= flipBits;
     const Status s = FakeWire::writeRead(address, sent.data(), txSize, rx, rxSize, limitMs, &wire_);
@@ -43,6 +44,7 @@ class ModelBus final : public testkit::I2cBus {
   size_t transfers = 0;
   bool isDead = false;
   testkit::I2cLines lines = testkit::I2cLines::Free;
+  size_t ignoreAt = 0;  // This write is acknowledged, and the chip does nothing.
   // The chip gets a wrong bit in this transfer, if it is a write, and nobody notices.
   size_t flipAt = 0, flipByte = 0;
   uint8_t flipBits = 0;

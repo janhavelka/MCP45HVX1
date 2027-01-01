@@ -52,5 +52,5 @@ class Mcp45hvx1Console {
   uint8_t address = board.address;
   MCP45HVX1::Resolution resolution = board.resolution;
   MCP45HVX1::ResistanceOption resistance = board.resistance;
-  uint8_t answered = board.address;  // the chip that has answered last
+  uint8_t started = 0;  // address of the last good init, 0: there was none yet
 };

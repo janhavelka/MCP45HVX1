@@ -67,9 +67,14 @@ Result answer(const Status& s) {
 uint8_t maxCode() { return chip().getDeviceInfo().maxWiperCode; }
 
 // ---------------------------------------------------------------- registers
+/// Another value than expected: the chip may have restarted, so the driver must not trust what it remembers.
+Status wrong(const char* text, int32_t found = 0) {
+  chip().invalidateDeviceState();
+  return Status::Error(Err::REGISTER_MISMATCH, text, found);
+}
 Status compare(const RegisterSnapshot& wanted, const RegisterSnapshot& found) {
-  if (found.wiper != wanted.wiper) return Status::Error(Err::REGISTER_MISMATCH, "The wiper is at another place", found.wiper);
-  if (found.tcon != wanted.tcon) return Status::Error(Err::REGISTER_MISMATCH, "The terminals are set in another way", found.tcon);
+  if (found.wiper != wanted.wiper) return wrong("The wiper is at another place", found.wiper);
+  if (found.tcon != wanted.tcon) return wrong("The terminals are set in another way", found.tcon);
   return Status::Ok();
 }
 Status expect(const RegisterSnapshot& wanted) {
@@ -80,11 +85,23 @@ Status expect(const RegisterSnapshot& wanted) {
 /// After a write: its error, or what the chip has then.
 Status leads(const Status& written, const RegisterSnapshot& wanted) { return written.ok() ? expect(wanted) : written; }
 
-/// Puts both registers to these values. Nothing is connected before the chip has shown that the wiper is there. After an error
-/// all of it can be sent again.
+/// The old values, for every row that changes or tests them. If the driver knows another value, nobody has written what is there
+/// now: after a restart all terminals are connected, and nothing may move the wiper then or put these values back later.
+Status readOld(Call& c, RegisterSnapshot& old) {
+  const mcp::SettingsSnapshot known = chip().getSettings();
+  const Status s = chip().readSnapshot(old);
+  const bool isOld = (!known.cachedWiperKnown || known.cachedWiper == old.wiper) && (!known.cachedTconKnown || known.cachedTcon == old.tcon);
+  if (!s.ok() || isOld) return s;
+  c.value("wiper", old.wiper);
+  c.hexValue("tcon", old.tcon, 2);
+  return wrong("Nothing was written, the chip may have restarted", old.wiper);
+}
+
+/// Puts both registers to these values. One transfer opens the terminals and moves the wiper, so no restart comes in between.
+/// Nothing is connected before the chip has shown that the wiper is there. After an error all of it can be sent again.
 Status moveTo(const RegisterSnapshot& to) {
-  Status s = chip().writeTcon(OPEN);
-  if (s.ok()) s = leads(chip().writeWiper(to.wiper), {to.wiper, OPEN});
+  const mcp::RegisterCommand commands[] = {{cmd::Command::WriteData, cmd::REG_TCON0, OPEN}, {cmd::Command::WriteData, cmd::REG_WIPER0, to.wiper}};
+  const Status s = leads(chip().sendCommands(commands, std::size(commands)), {to.wiper, OPEN});
   return s.ok() ? leads(chip().writeTcon(to.tcon), to) : s;
 }
 
@@ -110,7 +127,7 @@ void showTcon(Call& c, const Result& r, uint8_t tcon) {
 template <class Change, class Write>
 Result changed(Call& c, Change&& change, Write&& write) {
   RegisterSnapshot wanted, found;
-  Status s = chip().readSnapshot(wanted);
+  Status s = readOld(c, wanted);
   if (s.ok()) {
     change(wanted);
     s = write();
@@ -243,12 +260,12 @@ Result defaults(Call& c) {
 }
 Result setBoth(Call& c) {
   const RegisterSnapshot to{static_cast<uint8_t>(c.integer(0)), static_cast<uint8_t>(c.integer(1) | cmd::TCON_RESERVED_MASK)};
-  if (to.wiper > maxCode()) return answer(Status::Error(Err::INVALID_PARAM, "The chip has fewer places", maxCode()));
   const Status s = moveTo(to);
   c.verified(s.ok());
   return answer(s);
 }
-/// Works in every state, because the runner uses it to end a load. It only opens: no old value is written again.
+/// Works in every state, because the runner uses it to end a load. It only opens: no old value is written again. Without a started
+/// driver it goes to the chip of the last good init. If there was none, the device must first answer like this chip.
 Result off(Call& c) {
   uint8_t found = 0;
   Status s;
@@ -258,13 +275,19 @@ Result off(Call& c) {
   } else {
     const uint8_t write[] = {cmd::makeCommand(cmd::REG_TCON0, cmd::Command::WriteData), OPEN};
     const uint8_t ask = cmd::makeCommand(cmd::REG_TCON0, cmd::Command::ReadData);
-    uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
-    c.hexValue("addr", app->answered, 2);
-    s = mcp45hvx1_bus::answer(app->bus.write(app->answered, write, sizeof write, TRANSFER_MS));
-    if (s.ok()) s = mcp45hvx1_bus::answer(app->bus.transfer(app->answered, &ask, 1, rx, sizeof rx, TRANSFER_MS));
-    found = rx[cmd::READ_LSB_INDEX];
+    const uint8_t address = app->started ? app->started : app->board.address;
+    c.hexValue("addr", address, 2);
+    const auto look = [&] {
+      uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
+      s = mcp45hvx1_bus::answer(app->bus.transfer(address, &ask, 1, rx, sizeof rx, TRANSFER_MS));
+      found = rx[cmd::READ_LSB_INDEX];
+      if (s.ok() && (rx[cmd::READ_MSB_INDEX] || (found & cmd::TCON_RESERVED_MASK) != cmd::TCON_RESERVED_MASK)) s = wrong("This is no MCP45HVX1", found);
+    };
+    if (!app->started) look();
+    if (s.ok()) s = mcp45hvx1_bus::answer(app->bus.write(address, write, sizeof write, TRANSFER_MS));
+    if (s.ok()) look();
   }
-  if (s.ok() && found != OPEN) s = Status::Error(Err::REGISTER_MISMATCH, "The terminals are not open", found);
+  if (s.ok() && found != OPEN) s = wrong("The terminals are not open", found);
   c.verified(s.ok());
   return answer(s);
 }
@@ -279,7 +302,9 @@ Result init(Call&) {
   config.resolution = app->resolution;
   config.resistance = app->resistance;
   config.allowGeneralCall = true;  // the rows with "gc" ask before they use it
-  return answer(chip().begin(config));
+  const Status s = chip().begin(config);
+  if (s.ok()) app->started = app->address;
+  return answer(s);
 }
 Result startChip(Call& c) {
   const Status s = mcp45hvx1_bus::reset(&app->bus);
@@ -416,7 +441,6 @@ Result busRecover(Call& c) {
 }
 
 // ---------------------------------------------------------------- tests
-Status wrong(const char* text, int32_t found = 0) { return Status::Error(Err::REGISTER_MISMATCH, text, found); }
 
 Status checkProbe(const RegisterSnapshot&) {
   const uint32_t before = chip().totalSuccess() + chip().totalFailures();
@@ -536,7 +560,7 @@ Status runChecks(Call& c, const Check (&checks)[N], const RegisterSnapshot& befo
 Result selftest(Call& c) {
   c.startJob(10000);
   RegisterSnapshot before;
-  const Status s = chip().readSnapshot(before);
+  const Status s = readOld(c, before);
   return answer(s.ok() ? runChecks(c, READ_CHECKS, before) : s);
 }
 void putBack(Call& c, const RegisterSnapshot& before) {
@@ -549,8 +573,8 @@ void putBack(Call& c, const RegisterSnapshot& before) {
 Result selftestOutput(Call& c) {
   c.startJob(20000);
   RegisterSnapshot before;
-  Status s = chip().readSnapshot(before);
-  if (!s.ok()) return answer(s);
+  Status s = readOld(c, before);
+  if (!s.ok() || !c.keepGoing()) return answer(s);
   s = openAll(before);
   if (s.ok()) s = runChecks(c, WRITE_CHECKS, before);
   putBack(c, before);
@@ -561,7 +585,7 @@ Result stress(Call& c) {
   const uint32_t count = static_cast<uint32_t>(c.integer(0));
   c.startSamples(count * 2 * TRANSFER_MS + 1000);
   RegisterSnapshot first;
-  const Status s = chip().readSnapshot(first);
+  const Status s = readOld(c, first);
   if (!s.ok()) return answer(s);
   Samples samples("wiper");
   for (uint32_t i = 0; i < count && c.keepGoing(); ++i) {
@@ -577,8 +601,8 @@ Result stressMix(Call& c) {
   const uint32_t count = static_cast<uint32_t>(c.integer(0));
   c.startSamples(count * 5 * TRANSFER_MS + 2000);
   RegisterSnapshot before;
-  Status s = chip().readSnapshot(before);
-  if (!s.ok()) return answer(s);
+  Status s = readOld(c, before);
+  if (!s.ok() || !c.keepGoing()) return answer(s);
   s = openAll(before);
   RegisterSnapshot last{before.wiper, OPEN};
   Samples samples("wiper");
@@ -662,7 +686,6 @@ const char* cleanOf(std::string_view gitStatus) { return gitStatus == "clean" ? 
 // ---------------------------------------------------------------- the program around it
 I2cResult Mcp45hvx1Console::ReportedBus::transfer(uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limitMs) {
   const I2cResult r = owner_.board.bus.transfer(address, tx, txSize, rx, rxSize, limitMs);
-  if (r.ok() && address != cmd::GENERAL_CALL_ADDRESS) owner_.answered = address;
   owner_.console.effect(rxSize || r.noEffect() ? Effect::None : r.ok() ? Effect::Changed : Effect::Unknown);
   return r;
 }

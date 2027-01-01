@@ -247,8 +247,8 @@ def main() -> int:
         must_find(HEADER, r"^/// \| writeRegister\(\)", "/// | writeRegister(), writeTcon()",
                   "two rows")
         must_find(HEADER, r"^/// \| begin\(\)", "/// | begin(), recover()", "unknown ['recover']")
-        must_find(CONSOLE, r"chip\(\)\.invalidateDeviceState\(\)", "Status::Ok()",
-                  "missing ['invalidateDeviceState']")
+        must_find(CONSOLE, r"chip\(\)\.readWiperFraction\(fraction\)", "Status::Ok()",
+                  "missing ['readWiperFraction']")
         must_find(CONSOLE, r"chip\(\)\.getTerminalMode\(", "chip().getSoftwareShutdown(",
                   "missing ['getTerminalMode', 'readTerminalStatus']")
         must_find(SOURCE, r"^Status MCP45HVX1::readContinuous\(", "Status MCP45HVX1::other(",

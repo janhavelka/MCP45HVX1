@@ -341,8 +341,8 @@
 > stress mix 1000 confirm
 [I] stress mix: accepted, limit_ms=252000, cancel stops it
 >> off
-  1: 29 to 248, failed 0 of 9
-[E] stress mix: CANCELLED (-), detail=0, effect=changed, restored=yes, ok=9, failed=0, stopped by off
+  1: 29 to 248, failed 0 of 8
+[E] stress mix: CANCELLED (-), detail=0, effect=changed, restored=yes, ok=8, failed=0, stopped by off
 > 
 [I] off: OK (0), detail=0, effect=changed, verified=yes
 > selftest
@@ -371,8 +371,8 @@
   online: yes
   failures in a row: 0
   total_failed: 0
-  total_ok: 1212
-  last good transfer at: 2834 ms
+  total_ok: 1204
+  last good transfer at: 2825 ms
   last failed transfer at: 0 ms
   last failure: OK
   last_detail: 0

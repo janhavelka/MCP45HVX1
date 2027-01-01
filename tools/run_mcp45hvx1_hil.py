@@ -52,13 +52,17 @@ def terminals_fit(answer, saved):
     return ", ".join(wrong) or (None if tcon >= 0xF0 else "the upper bits of TCON are always 1")
 
 
-def repeated(field):
+def repeated(field, name="value", count=1):
     """Every byte is the present value of this register."""
     def judge(answer, saved):
-        value = int(saved["at"][field], 0)
-        found = bytes.fromhex(answer.get("values") or answer["value"][2:])
-        return None if found == bytes([value]) * len(found) and found else f"{found.hex()}, {value:#04x} wanted"
+        wanted = f"{int(saved['at'][field], 0):02x}" * count
+        return None if answer[name].removeprefix("0x") == wanted else f"{name}={answer[name]}, {wanted} wanted"
     return judge
+
+
+def put_back_at_once(answer, saved):
+    """A test that puts the old values back only at its second try has lost a transfer."""
+    return answer.get("cleanup")
 
 
 # ---------------------------------------------------------------- the plan
@@ -71,10 +75,11 @@ def plan(bench):
     fits = wiper_fits(taps, 10000)
 
     LOOK = ask("config", more=dict(save="at"))          # what the judges of the next steps compare with
-    READ = ask("read", more=dict(judge=lambda answer, saved: fits(answer, saved) or terminals_fit(answer, saved)))
+    PROBE = ask("probe", identity="none", **bench["probe"])
+    READ = ask("read", more=dict(after={}, judge=lambda answer, saved: fits(answer, saved) or terminals_fit(answer, saved)))
     SCAN = dict(command="scan", job=True, limit_ms=60000, expect=dict(fields=dict(
         found=str(len(everybody)), **{f"addr.{i}" if others else "addr": a for i, a in enumerate(everybody)})))
-    WIPER, TCON = ask("wiper", more=dict(judge=fits)), ask("tcon", more=dict(judge=terminals_fit))
+    WIPER, TCON = ask("wiper", more=dict(after={}, judge=fits)), ask("tcon", more=dict(after={}, judge=terminals_fit))
 
     def move(command, code):
         return [put(command, wiper=str(code)), WIPER]
@@ -87,7 +92,10 @@ def plan(bench):
 
     def stress_mix(count):
         return dict(command=f"stress mix {count} confirm", job=True, limit_ms=count * 250 + 20000,
-                    expect=dict(effect="changed", fields=dict(ok=str(count), failed="0", restored="yes")), after={})
+                    expect=dict(effect="changed", fields=dict(ok=str(count), failed="0", restored="yes")), judge=put_back_at_once, after={})
+
+    def passed(*names):
+        return {f"passed.{i}": name for i, name in enumerate(names)}
 
     not_tested = [("color", "only changes the text for people"),
                   ("V+ and V-", "the chip answers without them, so the bus cannot show that they are missing. Measure them"),
@@ -156,27 +164,29 @@ def plan(bench):
         cases=[
             # ------------------------------------------------ only looks
             dict(id="start", kind="check", steps=[
-                READY, ask("addr", addr=address, used=address), ask(f"addr {address}", addr=address, used=address),
-                ask("variant", variant=variant, used=variant), ask(f"variant {variant}", variant=variant, used=variant), ask("rab", rab="10k", used="10k"),
+                ask("recover"), READY,                                          # also after an older fault, or if somebody typed invalidate
+                ask(f"addr {address}", addr=address, used=address), ask("addr", addr=address, used=address),
+                ask(f"variant {variant}", variant=variant, used=variant), ask("variant", variant=variant, used=variant), ask("rab 10k", rab="10k", used="10k"), ask("rab", rab="10k", used="10k"),
                 ask("info", variant=variant, rab="10k", taps=str(taps), default=str(middle), step_mohm=str(round(10000000 / last)), max_ua="12500"),      # Table 5-3
                 ask("health", online="yes", failures="0"),
-                LOOK, ask("settings", more=dict(same="at", free=["pointer"])),
+                ask("settings", more=dict(save="old")), ask("config", more=dict(same="old", free=["pointer"])),      # what recover has read is still there
                 dict(command="help mode", expect=dict(fields={"class": "load", "confirm": "yes"})),
                 ask("cancel", stopped="none")]),
             dict(id="bus", kind="check", steps=[
                 ask("health", more=dict(save="health")),
-                SCAN, ask("probe", addr=address, variant=variant, identity="none"), ask(f"probe {address}", addr=address),
+                SCAN, PROBE, ask(f"probe {address}", addr=address),
                 *([ask(f"probe {empty}", "I2C_NACK_ADDR")] if empty else []),
                 dict(command="health", same="health")]),                        # none of them counts
             dict(id="read", kind="check", steps=[
                 LOOK, READ, WIPER, TCON,
-                *(ask(command, more=dict(judge=repeated(field))) for n, field in ((0, "wiper"), (4, "tcon")) for command in (f"reg {n}", "last", f"reg {n} 1", f"reg {n} 32", "last")),
-                ask("recover"), READY, ask("selftest"), stress(100), LOOK]),
+                *(ask(command, more=dict(judge=repeated(field, *how))) for n, field in ((0, "wiper"), (4, "tcon"))
+                  for command, *how in ((f"reg {n}",), ("last",), (f"reg {n} 1", "values"), (f"reg {n} 32", "values", 32), ("last",))),
+                ask("recover"), READY, ask("selftest", **passed("probe", "repeated", "decoding", "jobs")), stress(100), ask("config", more=dict(same="at"))]),
             dict(id="cancel", kind="check", steps=[
                 dict(command="stress 100000", job=True, limit_ms=10020000, cancel_ms=1000, expect=dict(code="CANCELLED", fields=dict(failed="0"))),
                 ask("result", name="stress"), READY]),
             # ------------------------------------------------ what the driver knows, and the chip that it talks to
-            dict(id="driver", kind="check", steps=[
+            dict(id="driver", kind="check", state=["addr"], own=["addr", "used"], steps=[       # a failed init stops the driver, the restore starts it again
                 step for command in ("recover", "init") for step in (
                     LOOK, ask("invalidate"), ask("status", unproven="yes"), ask("settings", wiper="unknown", tcon="unknown", pointer="unknown"),
                     ask(command), READY, ask("settings", more=dict(same="at", free=["pointer"])))]),
@@ -187,7 +197,7 @@ def plan(bench):
             *([dict(id="absent", kind="check", state=["addr"], own=["addr", "used"], steps=[
                 ask(f"probe {empty}", "I2C_NACK_ADDR"),                         # never starts with a chip that the bench file does not name
                 ask(f"addr {empty}", addr=empty, used=address), ask("init", "I2C_ERROR"), ask("status", state="UNINIT"), ask("addr", addr=empty, used="none"),
-                *refused("NOT_INITIALIZED", "config", "read", "recover"), ask("off", effect="changed", addr=address),      # goes to the chip that has answered last
+                *refused("NOT_INITIALIZED", "config", "read", "recover"), ask("off", effect="changed", addr=address),      # goes to the chip of the last good init
                 ask(f"addr {address}", addr=address), ask("init", more=dict(after=dict(tcon=OPEN))), READY])] if empty else []),
             # ------------------------------------------------ the wiper moves, A, W and B are open
             dict(id="wiper", kind="check", steps=[
@@ -208,9 +218,11 @@ def plan(bench):
                 *connect("shutdown off confirm", "0xff"), *connect("shutdown on confirm", "0xf7"), OFF, TCON,
                 *connect("tcon 0x0A confirm", "0xfa"), *connect("wreg 4 0xFC confirm", "0xfc"), ask("reg 4", value="0xfc"), *connect("tcon 0xF8 confirm", OPEN),
                 *connect("set {wiper} 0xFB confirm", "0xfb")]),
-            dict(id="selftest", kind="test", command="selftest output confirm", limit_ms=30000),
+            dict(id="selftest", kind="check", steps=[
+                dict(command="selftest output confirm", job=True, limit_ms=30000, judge=put_back_at_once, after={},
+                     expect=dict(effect="changed", fields=dict(restored="yes", **passed("places", "steps", "commands", "write-jobs", "terminals"))))]),
             dict(id="cancel_mix", kind="check", steps=[
-                dict(command="stress mix 100000 confirm", job=True, limit_ms=25020000, cancel_ms=1000, expect=dict(code="CANCELLED", effect="changed", fields=dict(failed="0", restored="yes")), after={}),
+                dict(command="stress mix 100000 confirm", job=True, limit_ms=25020000, cancel_ms=1000, expect=dict(code="CANCELLED", effect="changed", fields=dict(failed="0", restored="yes")), judge=put_back_at_once, after={}),
                 READY]),
             # ------------------------------------------------ every device on the bus
             dict(id="general_call", kind="check", steps=[
@@ -234,7 +246,7 @@ def plan(bench):
             dict(id="long", kind="soak", cycles=10, cycle_ms=60000, fresh="the driver counts each good transfer, and each sample of stress mix looks for the values of the one before", cycle=[
                 ask("health", more=dict(save="health")), OFF, *move("wiper 85 confirm", 85), stress(100, after={}), stress_mix(100), *move("inc 9 confirm", 94), *move("frac 0.9 confirm", round(last * 0.9)),
                 stress(100, after={}), ask("recover"), READY, ask("health", total_failed=[0, 0], more=dict(minus="health", after={})), put("off")]),
-            dict(id="end", kind="check", command="health", expect=dict(fields=dict(online="yes", failures="0"))),
+            dict(id="end", kind="check", steps=[ask("config", more=dict(same="old", free=["pointer"])), ask("health", online="yes", failures="0")]),
         ],
         not_restorable=not_restorable, not_tested=not_tested,
     )
