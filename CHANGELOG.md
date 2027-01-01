@@ -21,9 +21,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - Handle `Err::STATE_UNKNOWN` of wiper steps: read or write the wiper, then
   step again. It comes after a failed wiper write, a failed step, a read that
   shows a restart of the chip, or `invalidateDeviceState()`.
-- Update Arduino CLI scripts that use `mid`. Both examples now select the
-  power-on Wiper code, `0x3F` for MCP45HV31 or `0x7F` for MCP45HV51.
-  Use `frac 0.5` for the rounded half-scale codes `0x40` and `0x80`.
+- Programs that talk to the example console need its new commands, see
+  "Changed" and "Removed". Every write needs `confirm`, and `wiper mid` is the
+  power-on code, `0x3F` for MCP45HV31 or `0x7F` for MCP45HV51. `frac 0.5` gives
+  `0x40` and `0x80`.
 - Preserve transport errors when a command may have reached the device.
   Use `I2C_ERROR` if the adapter cannot distinguish the failure. See the
   [API contract](docs/MCP45HVX1_API_CONTRACT.md) for callback requirements.
@@ -43,11 +44,51 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   and the literal test of all constants, with the code.
 - Native regressions for register selection, pending write verification,
   configuration reuse, recovery, command framing and both resolutions.
-- Host-side CLI and tooling tests, a strict Doxygen public API check and
-  a compile-time check that the Wire buffer holds at least 64 bytes.
+- Tests of the tools and a strict Doxygen public API check.
+- `examples/README.md`, a list of all console commands in the README, and a PC
+  test of the shipped console with a model of the chip (`native_console`).
+- New console commands: `off` opens A, W and B in every state, `set` moves the
+  wiper with open terminals and connects them only after the wiper was read back,
+  `config` reads both registers from the chip, and `status`, `result`, `cancel`,
+  `invalidate`, `send`, `reg <reg> <count>`, `probe <addr>`, `help <group>`.
 
 ### Changed
 
+- The console is new and the same on Arduino and ESP-IDF. It is on the shared
+  parts in `examples/common/testkit/`. Every command ends with one line that has
+  code, detail and effect, a program can send requests with a checksum, and a long
+  command does not block the input. After a write it reads both registers and says
+  `verified=yes` only if they have the wanted values. The driver code `BUSY` is shown
+  as `DRIVER_BUSY`, because `BUSY` means that another command runs.
+- These console commands do something else than before:
+
+  | Command | Before | Now |
+  | --- | --- | --- |
+  | Every command that moves the wiper, changes TCON or sends a General Call | Ran at once, General Call after `gc arm` | Needs `confirm` at its end |
+  | `iface_reset` | Ran at once | Second name of `busrecover confirm`, because other devices see the clocks |
+  | `addr <a>`, `variant <v>` | Started the driver again | Only select, then `init` |
+  | `begin` | Took address and resolution | Second name of `init`, without values. It starts with `addr`, `variant` and `rab` |
+  | `cfg` | Remembered settings | Second name of `config`, reads the chip |
+  | `dump` | Also read with the last address | Second name of `read`. `last` reads with the last address |
+  | `state` | One line of the state | Second name of `health`. `status` has the short form |
+  | `inc`, `dec` | One step without a number | Need the number |
+  | `stress`, `stress_mix` | 1 to 255, 8 without a number | 1 to 100000, need the number |
+  | `stress_mix` | Changed wiper and terminals together | Opens the terminals first and connects them only at the end |
+  | `selftest output` | Moved the wiper with the terminals as they were | Opens the terminals first, connects them only with the wiper at its old place |
+  | Any command while another one runs | Was accepted | `BUSY`, `status`, `result`, `cancel` and `off` still work |
+
+- The examples take address and part from the build defines
+  `MCP45HVX1_I2C_ADDRESS` and `MCP45HVX1_BITS` in `examples/common/BoardConfig.h`.
+- The ESP-IDF example moved from `examples/espidf_basic` to
+  `examples/esp_idf/basic`. The component now also has `examples/common`, which
+  this example needs.
+- The component manifest accepts ESP-IDF 5.5.5 or newer instead of 6.0.1 or
+  newer. CI builds the example with 5.5.5 and 6.1 for both targets.
+- The examples run I2C at 380 kHz instead of 400 kHz, because the ESP32 holds SCL
+  low for less than the 1300 ns of Fast mode at 400 kHz.
+- The Arduino monitor uses DTR on the ESP32-S2, whose console needs it.
+- The version shows the full commit hash, also on ESP-IDF, and `unknown` instead of
+  `clean` when Git fails.
 - One read that differs from the last known value, or an answer that is not
   valid for its register, ends the trust in both registers. Before, the other
   cached value stayed valid after a restart of the chip.
@@ -77,6 +118,21 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   `cmd::REG_TCON0` for the two implemented register addresses.
 - Completed prompts, historical audit reports and unused example and test
   helpers. Hardware evidence remains in the validation record.
+- Console commands `?` and `ver` (use `help`, `version`), `verbose`, `errata` (see
+  the [device reference](docs/DEVICE_REFERENCE.md)), `zero`, `mid`, `max` (use
+  `wiper zero`, `wiper mid`, `wiper max`), `wiper percent`, `wiper fraction` (use
+  `frac`), `frac` without a value (use `read`), `tcon default` (use `defaults` or
+  `tcon 0xFF`), `term <a|w|b>`, `mode` and `shutdown` without a value (use `tcon`),
+  `raw` (use `read`), `raw write` (use `wreg`), `gc arm`, `gc disarm` and
+  `selftest safe` (use `selftest`).
+- Console values that were second names: `502`, `103`, `503`, `104` and plain ohms
+  such as `5000` of `rab`, `potentiometer`, `b-w`, `a-w`, `rheostat-bw`,
+  `rheostat-aw`, `floating` and `wiper-floating` of `mode`, `7bit`, `bits7`,
+  `mcp45hv31` and the same for 8 bits of `variant`, and `yes`, `true`, `no` and
+  `false` instead of `on` and `off`. Upper case is refused.
+- The own I2C and console helpers of the examples (`I2cTransport.h`,
+  `I2cScanner.h`, `CliShell.h`, `CliStyle.h`, `HealthView.h`, `BuildConfig.h` and
+  `Log.h`). `examples/common/Mcp45hvx1Bus.h` has the callbacks for both frameworks.
 
 ### Fixed
 
@@ -95,13 +151,9 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - Local callback rejections leave health counters unchanged.
 - Polling without a job returns `INVALID_PARAM`. Zero-step jobs publish their
   own completed result, and subsequent polls retain the final status.
-- The example transports preserve ambiguous NACKs and short reads as
-  `I2C_ERROR`. The Arduino adapter also closes short writes, bounds the
-  Wire timeout and reports bus initialization and reset failures.
-- Both CLIs enforce argument bounds and accept the same terminal-mode
-  aliases. Arduino verifies both restored registers and reports its restore
-  flag separately. ESP-IDF handles fragmented and oversized console input
-  and reports the current `verbose` setting when queried.
+- The example callbacks report a missing acknowledge and a short read of a
+  transfer as `I2C_ERROR`, because they cannot tell the phase, and report a bus
+  that did not start or stays low.
 - Contract checks handle comments and literals correctly. The hardware
   test runner recognizes detailed help and ambiguous transport errors.
 - The HIL runner recognizes both CLI variant formats, skips writes when

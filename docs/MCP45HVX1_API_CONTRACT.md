@@ -6,7 +6,7 @@ This contract describes the unreleased 2.0.0 API. See the
 ## Scope
 
 Software tests and static guards verify transport framing, status propagation,
-cache behavior, and CLI contracts. They cannot prove output-changing analog
+cache behavior, and the example console. They cannot prove output-changing analog
 behavior, analog accuracy, high-voltage safety, WLAT/SHDN physical output
 behavior, rail-cycle behavior, fault recovery on a physical fault fixture, or
 General Call safety on a shared bus. Those gates live in
@@ -46,15 +46,12 @@ address NACK to `DEVICE_NOT_FOUND`. Other failures, including NACKs during
 optional startup writes, retain the transport status and detail.
 
 An adapter must preserve uncertainty when its framework cannot distinguish
-address and data NACKs. ESP-IDF 6.0.1 combines these into
-`ESP_ERR_INVALID_RESPONSE`; the example maps a transmit/combined-transfer NACK
-to `I2C_ERROR`, retaining the native detail. The same native response can
-also wrap an internal transaction timeout, including on receive-only calls,
-so that response never proves an address NACK. ESP32 Wire combines write NACK causes and exposes
-only a byte count for reads; its example reports ambiguous NACKs and short
-reads (including zero bytes) as `I2C_ERROR`. Thus `DEVICE_NOT_FOUND` is not
-guaranteed from either example's combined `begin()`/`probe()` read. No extra
-probe or retry attempts to reconstruct a failed transaction's history.
+address and data NACKs. ESP-IDF and the Wire class of the ESP32 cannot, so
+`examples/common/Mcp45hvx1Bus.h` reports a missing acknowledge and a short read
+of a transfer as `I2C_ERROR` and keeps the raw code. Thus `DEVICE_NOT_FOUND` is
+not guaranteed from the read of `begin()` and `probe()` with the example
+callbacks. No extra probe or retry tries to find out what happened in a failed
+transfer. See the [port guide](IDF_PORT.md#error-mapping) for the whole mapping.
 
 ## Transport Ownership
 
@@ -65,7 +62,7 @@ probe or retry attempts to reconstruct a failed transaction's history.
   `Config::busReset` callbacks.
 - The write callback must support up to `cmd::MAX_COMMAND_CHUNK` (64) bytes
   per INC/DEC transaction. This is a driver work/buffer bound, not a silicon
-  limit. Both supplied adapters support it; smaller transports must reject
+  limit. The bus of the examples supports it; smaller transports must reject
   oversize requests before bus access with `INVALID_PARAM`.
 - `i2cUser`, `controlUser`, and `timeUser` are non-owning context pointers and
   must outlive every driver call that may use them.
@@ -271,7 +268,7 @@ the original error and preserves enough runtime state for `readWiper()`,
   max/default Wiper code, nominal resistance, ideal step, terminal-current
   limit.
 - `siliconErrataInfo()` returns static DS80000649B release-gate information for
-  CLI diagnostics and documentation; it is not proof that any physical silicon
+  diagnostics and documentation; it is not proof that any physical silicon
   lot is unaffected.
 - `maxWiperCode()`, `defaultWiperCode()`, `nominalResistanceOhms()`,
   `stepResistanceOhms()`, `maxTerminalCurrentMilliAmps()`,
@@ -347,33 +344,28 @@ Each broadcast can change every other device that takes the General Call. Call
 Production firmware must require isolated-bus evidence or a documented
 shared-bus risk acceptance before enabling output-changing General Call use.
 
-The interactive Arduino and ESP-IDF diagnostic examples opt into this core flag
-because their CLI layer provides an additional one-shot `gc arm` gate and
-operator warnings. Application bus managers should make their own explicit
-policy decision rather than inheriting that example policy blindly.
+The console of the examples sets this flag, because each of its `gc` commands
+needs `confirm`. Application bus managers should make their own explicit policy
+decision rather than take over the one of the example.
 
-## CLI Wiper Presets And Migration
+## Wiper Presets
 
-Both diagnostic CLIs write these exact register codes. All three commands
-can change the analog output and reject trailing arguments.
+`setWiperZeroScale()`, `setWiperMidScale()` and `setWiperFullScale()` write these
+codes:
 
-| Resolution | `zero` | `mid` (POR midpoint) | `max` |
+| Resolution | Zero | Middle, as after power-on | Full |
 |---|---:|---:|---:|
 | 8-bit / MCP45HV51 | `0x00` | `0x7F` | `0xFF` |
 | 7-bit / MCP45HV31 | `0x00` | `0x3F` | `0x7F` |
 
-In Unreleased development after v1.1.0, Arduino `mid` changed from `0x80` to
-`0x7F` (8-bit) and from `0x40` to `0x3F` (7-bit), matching the pre-existing
-ESP-IDF behavior. Update
-scripts that assert the old Arduino codes. `frac 0.5` still uses fractional
-rounding and writes `0x80` / `0x40`; use it when that is the intended code.
-Readback establishes register contents; SHDN/WLAT and external circuitry can
-override the physical output.
+`setWiperFraction(0.5f)` rounds to `0x80` and `0x40`. Readback establishes
+register contents; SHDN/WLAT and external circuitry can override the physical
+output.
 
 ## High-Voltage Safety
 
 Software cannot enforce analog rail voltage, terminal current, load impedance,
 thermal limits, or external circuit response. Use low-voltage safe-load testing
-before high-voltage testing and measure P0A/P0W/P0B externally. Direct CLI
-writes can leave the output changed. Capture the baseline before testing,
+before high-voltage testing and measure P0A/P0W/P0B externally. Writes
+leave the output changed. Capture the baseline before testing,
 then restore and verify it or record the output as uncertain.

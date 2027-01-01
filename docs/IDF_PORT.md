@@ -1,105 +1,65 @@
 # ESP-IDF Port
 
-The driver core is framework-neutral. Public headers and `src/` do not include
-Arduino, ESP-IDF, FreeRTOS, `Wire`, logging, or framework timing headers.
-Applications inject all I2C and timing behavior through `Config` callbacks.
+The core is framework-neutral. `include/` and `src/` contain no Arduino,
+ESP-IDF, FreeRTOS, `Wire`, GPIO, logging or delay code. Applications give all
+I2C and time through the callbacks of `Config`.
 
-## Native Example Boundary
+## Example
 
-The ESP-IDF example in `examples/espidf_basic` is a native IDF application:
+`examples/esp_idf/basic` is a diagnostic console, the same source as on
+Arduino. It starts in `app_main` and uses the bus and port classes of
+`examples/common/testkit/`, which are built on `driver/i2c_master.h`,
+`esp_timer`, FreeRTOS delays and the console port of ESP-IDF. It contains no
+Arduino code. The commands are in the [README](../README.md#console-commands).
 
-- entry point is `app_main()`
-- I2C uses `driver/i2c_master.h`
-- timestamps use `esp_timer_get_time()` through `Config::nowMs`
-- delays use `vTaskDelay()`
-- command input uses fixed C buffers
-- console setup selects the configured UART, USB Serial/JTAG, or ROM USB CDC
-  VFS; unsupported consoles and initialization failures stop with a diagnostic
+The example does not include a shared-bus mutex or a retry and recovery policy
+for other devices on the bus.
 
-The ESP-IDF example must not include Arduino sources or compatibility facades
-such as `Arduino.h`, `Wire.h`, `String`, `Serial`, `TwoWire`,
-`ArduinoCompat`, or `IdfArduinoCompat`.
-
-The Arduino example and ESP-IDF example share a command contract, not
-implementation source. `tools/check_idf_example_contract.py` enforces the
-native-IDF boundary and command coverage.
-
-## CLI Behavior
-
-Both examples support the following diagnostic commands and input rules.
-
-- command input is normalized to lowercase and split on whitespace
-- `help <command>` and `? <command>` show aliases, safety, syntax, and examples
-  without executing the selected command
-- byte-sized and output-changing arguments use bounded parsers
-- no-argument commands reject trailing tokens, including `zero`, `mid`, and
-  `max`; long-form terminal-mode aliases agree between the examples
-- `color on|off` controls ANSI status/warning output
-- `selftest safe` remains read-only
-- `stress` is read-only
-- `selftest output` and `stress_mix` change output and attempt to restore
-  and verify the Wiper/TCON baseline. Check the restore result and measure
-  the output. The examples can use different intermediate Wiper codes.
-- direct writes such as `wiper <code>` take effect without an arming command
-  and can leave the register changed
-- `state`, `drv`/`health`, and `cfg` expose address, variant, resolution, RAB,
-  cache-known flags, last status, and uncertainty
-- `gc arm` prints bus-wide, DS80000649B, and isolated-bus-evidence warnings
-  before enabling one General Call command
-
-The example sets `Config::allowGeneralCall = true` only for diagnostic CLI use.
-That is not production bus-manager policy; application firmware must make its
-own explicit General Call decision.
-
-Input polls are nonblocking and bounded. A fixed buffer assembles commands
-across polls and transient `EAGAIN`/`EWOULDBLOCK`/`EINTR` errors are cleared.
-CR, LF, and CRLF terminate commands; overlong lines and invalid control bytes
-are discarded through the terminator so a truncated output command cannot
-execute. A partial line or disconnected host does not hold the task inside a
-blocking line read. Physical console behavior still requires an ESP-IDF HIL
-session; build and host tests alone do not establish it.
-
-`initConsole()` has no recorded runtime validation, and no recorded HIL run
-has driven this native CLI. CI compiles the example. The host tests in
-`tests/test_idf_console.cpp` exercise the extracted `pollConsole()` input
-logic, but do not execute driver installation or VFS line-ending setup.
-UART, USB Serial/JTAG, and USB CDC console initialization remain runtime
-validation tasks.
-
-The adapter retains ESP-IDF error detail. Version 6.0.1 reports both address
-and data NACKs as `ESP_ERR_INVALID_RESPONSE`, and can return that same code
-after an internal transaction timeout. It therefore maps to `I2C_ERROR` even
-on receive-only calls. Explicit `ESP_ERR_TIMEOUT` maps to `I2C_TIMEOUT`;
-`ESP_ERR_INVALID_STATE` remains a bus/setup error. See the
-transport discussion in [`MCP45HVX1_API_CONTRACT.md`](MCP45HVX1_API_CONTRACT.md).
-
-## Build Evidence
-
-The repository configures pure ESP-IDF CI builds for `esp32s3` and `esp32s2`
-using ESP-IDF `v6.0.1`. Local ESP-IDF evidence exists only when `idf.py` is on
-`PATH` and an actual build log is recorded.
-
-Use:
+The component manifest requires ESP-IDF 5.5.5 or newer. CI builds the example
+with 5.5.5 and 6.1, each for the ESP32-S3 and the ESP32-S2. The sources contain
+no version switch.
 
 ```bash
-idf.py -C examples/espidf_basic set-target esp32s3 build
-idf.py -C examples/espidf_basic set-target esp32s2 build
+idf.py -C examples/esp_idf/basic set-target esp32s3 build
 ```
 
-When local ESP-IDF tooling is unavailable, cite the relevant CI workflow run
-instead. Do not claim a pure ESP-IDF build passed without a local log or a
-reviewed CI log for the target commit.
+`tools/check_idf_example_contract.py` keeps Arduino code out of the example and
+checks its build files. `tools/check_cli_contract.py` checks that both
+frameworks use the same console and bus.
 
-## Contract Guards
+## What The Application Must Provide
 
-Run these checks after IDF-example changes:
+1. One owner for the bus and device handles of `driver/i2c_master.h`.
+2. A lock around all driver calls and all other users of the bus.
+3. `i2cWrite` and `i2cWriteRead` callbacks that keep the given time limit and
+   take writes of 64 bytes. `i2cWriteRead` also gets `txLen` 0: only a read.
+4. Access to address `0x00` for General Call, if it is allowed.
+5. Its own rules for retries, bus recovery, pins, pull-ups and supply rails.
 
-```bash
-python tools/check_idf_example_contract.py
-python tools/check_cli_contract.py
-```
+Do not call the driver from an interrupt.
 
-The guards reject stale docs saying the native ESP-IDF example is absent,
-placeholder command behavior, unsafe parse-to-byte casts, no-op color support,
-Arduino compatibility leakage, and `selftest output` implementations that do
-not perform a real output-changing restore flow.
+## Error Mapping
+
+The `i2c_master` calls return broad `esp_err_t` values. They do not prove which
+byte had no acknowledge. ESP-IDF 6 can give `ESP_ERR_INVALID_RESPONSE` for a
+missing acknowledge and for an internal timeout.
+`examples/common/Mcp45hvx1Bus.h` maps them so, and keeps the raw code in
+`Status::detail`:
+
+| Result of the bus class | Library mapping | Meaning |
+| --- | --- | --- |
+| Transfer completed | `Err::OK` | |
+| `ESP_ERR_TIMEOUT` | `Err::I2C_TIMEOUT` | Also a lock that was not free. Does not prove that the device is absent. |
+| Refused before the bus was used | `Err::INVALID_PARAM` | Nothing was sent. |
+| No acknowledge of an address-only probe | `Err::I2C_NACK_ADDR` | The only case that proves an absent address. A transfer never gives it. |
+| Any other `esp_err_t` | `Err::I2C_ERROR` | A write may have reached the chip. |
+
+An own adapter may use `Err::I2C_NACK_ADDR` and `Err::I2C_NACK_DATA` for a
+transfer only if it can tell the phase. `Err::BUSY` means that nothing was
+sent, so never return it for a transfer that was started.
+
+## What Is Not Proven
+
+CI proves that the example compiles. No recorded hardware run has used the
+native ESP-IDF example. Electrical, fault and load tests are in the
+[hardware validation guide](MCP45HVX1_HARDWARE_VALIDATION.md).

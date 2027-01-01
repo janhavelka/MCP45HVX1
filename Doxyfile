@@ -31,11 +31,11 @@ REFERENCED_BY_RELATION = YES
 REFERENCES_RELATION    = YES
 STRIP_CODE_COMMENTS    = NO
 
-INPUT                  = README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md include src docs examples/common examples/01_basic_bringup_cli examples/espidf_basic
+INPUT                  = README.md CHANGELOG.md CONTRIBUTING.md SECURITY.md include src docs examples
 FILE_PATTERNS          = *.h *.cpp *.md
 RECURSIVE              = YES
-EXCLUDE_PATTERNS       = */.pio/* */.git/* */test/* */docs/reference-pdfs/*
-EXAMPLE_PATH           = examples/01_basic_bringup_cli examples/espidf_basic examples/common
+EXCLUDE_PATTERNS       = */.pio/* */.git/* */test/* */testkit/* */docs/reference-pdfs/*
+EXAMPLE_PATH           = examples/01_basic_bringup_cli examples/esp_idf/basic examples/common
 
 USE_MDFILE_AS_MAINPAGE = README.md
 FULL_PATH_NAMES        = NO

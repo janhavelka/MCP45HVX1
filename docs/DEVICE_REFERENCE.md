@@ -23,7 +23,7 @@ The driver treats the part as volatile-only. §4.4 states the memory space
 
 ## I2C Addressing
 
-The driver and both CLIs accept **7-bit addresses `0x3C..0x3F`**. The five
+The driver and the example console accept **7-bit addresses `0x3C..0x3F`**. The five
 fixed bits `01111` are followed by A1 and A0 (§6.2.4, Table 6-2, Figure 6-9).
 The on-wire control byte is the address shifted left by one plus the R/W bit.
 For example, `0x3C` uses `0x78` for writes and `0x79` for reads. The
@@ -249,7 +249,7 @@ bound. Zero-scale switch current, actual voltage, transient response, and
 package thermal limits need separate assessment.
 
 The library deliberately provides no `minSafeWiperCode()` guarantee: it has
-no measured voltage, load, or thermal input, and the diagnostic CLI cannot
+no measured voltage, load, or thermal input, and the example console cannot
 assume a 36 V rheostat. Applications must enforce their measured circuit's
 limits and verify them externally.
 

@@ -9,7 +9,7 @@ targets:
   - esp32s2
   - esp32s3
 dependencies:
-  idf: ">=6.0.1"
+  idf: ">=5.5.5"
 files:
   exclude:
     - ".github/**/*"
@@ -18,11 +18,9 @@ files:
     - "**/__pycache__/**/*"
     - "**/*.pyc"
     - "test/**/*"
-    - "tests/**/*"
     - "tools/**/*"
     - "scripts/**/*"
     - "examples/01_basic_bringup_cli/**/*"
-    - "examples/common/**/*"
     - "docs/**/*.pdf"
     - "AGENTS.md"
     - "CODEOWNERS"

@@ -70,15 +70,17 @@ guard. On Windows it selects the PlatformIO installation through
   Arduino, `Wire`, ESP-IDF, FreeRTOS, `Serial`, framework logging, framework
   delays, global bus ownership, pin ownership, or task ownership. All bus and
   timing behavior arrives through `Config` callbacks.
-- `examples/common/` holds Arduino-only helpers shared by the Arduino example.
-  These target ESP32; they are not framework-neutral and are not library API.
-- `examples/espidf_basic/` must be a native ESP-IDF application: `app_main()`,
-  `driver/i2c_master.h`, `esp_timer`, `vTaskDelay`, fixed C buffers. It must not
-  include Arduino sources or compatibility facades (`Arduino.h`, `Wire.h`,
+- `examples/common/` holds the console and the I2C callbacks of both examples.
+  They compile on Arduino, on ESP-IDF and on a PC, and are not library API.
+- `examples/common/testkit/`, `test/testkit/` and `tools/testkit/` are copies of
+  shared files. Never edit them here, `tools/testkit/check_copy.py` finds it.
+- `examples/esp_idf/basic/` must be a native ESP-IDF application: `app_main()`
+  and no Arduino sources or compatibility facades (`Arduino.h`, `Wire.h`,
   `String`, `Serial`, `TwoWire`, `ArduinoCompat`).
-- The two examples share a command contract, not implementation source.
-  `tools/check_cli_contract.py` and `tools/check_idf_example_contract.py`
-  enforce that contract.
+- A command that can change the output has the class `load` and needs `confirm`,
+  a General Call has the class `bus`. A new public call gets a command.
+  `tools/check_cli_contract.py`, `tools/check_idf_example_contract.py` and
+  `tools/check_driver_tables.py` check the examples.
 - Every fallible public operation returns `Status`.
 
 ## Design Rules

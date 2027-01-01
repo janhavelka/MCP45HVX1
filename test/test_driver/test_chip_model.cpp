@@ -4,7 +4,7 @@
 
 #include <random>
 
-#include "FakeMcp45hvx1.h"
+#include "../FakeMcp45hvx1.h"
 #include "MCP45HVX1/MCP45HVX1.h"
 
 using namespace MCP45HVX1;

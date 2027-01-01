@@ -102,12 +102,7 @@ jobs:
         run: python tools/run_hil_mcp45hvx1.py --parser-self-test
 
       - name: Run native tests
-        run: pio test -e native
-
-      - name: Test Arduino CLI recovery and argument handling
-        run: |
-          g++ -std=c++17 -Wall -Wextra -Werror=return-type -I. -Iinclude -Iexamples -Itest/stubs tests/test_arduino_cli.cpp src/MCP45HVX1.cpp -o "$RUNNER_TEMP/arduino-cli-test"
-          "$RUNNER_TEMP/arduino-cli-test"
+        run: pio test -e native -e native_console
 
   validate-library:
     runs-on: ubuntu-latest
@@ -137,7 +132,13 @@ jobs:
         run: python tools/check_cli_contract.py
 
       - name: Validate library package
-        run: pio pkg pack
+        run: |
+          pio pkg pack --output "$RUNNER_TEMP/package.tar.gz"
+          mkdir "$RUNNER_TEMP/package"
+          tar -xzf "$RUNNER_TEMP/package.tar.gz" -C "$RUNNER_TEMP/package"
+          cd "$RUNNER_TEMP/package"
+          g++ -std=c++17 -Wall -Wextra -Wpedantic -Werror -Iinclude -fsyntax-only src/MCP45HVX1.cpp \
+            examples/common/Mcp45hvx1Console.cpp examples/common/testkit/testkit_console.cpp
 
   documentation:
     runs-on: ubuntu-24.04
@@ -163,6 +164,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        idf: [v5.5.5, v6.1]
         target:
           - esp32s3
           - esp32s2
@@ -171,20 +173,20 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Build ESP-IDF example for ${{ matrix.target }}
+      - name: Build ESP-IDF example for ${{ matrix.target }} with ${{ matrix.idf }}
         uses: espressif/esp-idf-ci-action@v1
         with:
-          esp_idf_version: v6.0.1
+          esp_idf_version: ${{ matrix.idf }}
           target: ${{ matrix.target }}
-          path: examples/espidf_basic
+          path: examples/esp_idf/basic
           command: idf.py set-target ${{ matrix.target }} build
 
       - name: Upload ESP-IDF build logs for ${{ matrix.target }}
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: esp-idf-build-logs-${{ matrix.target }}
+          name: esp-idf-build-logs-${{ matrix.target }}-${{ matrix.idf }}
           path: |
-            examples/espidf_basic/build/**/*.log
-            examples/espidf_basic/build/log/**
+            examples/esp_idf/basic/build/**/*.log
+            examples/esp_idf/basic/build/log/**
           if-no-files-found: ignore

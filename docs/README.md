@@ -13,7 +13,7 @@ records the earlier ESP32-S2 safe-only runs and the physical tests still open.
 | [`MCP45HVX1_API_CONTRACT.md`](MCP45HVX1_API_CONTRACT.md) | Public software contract: transport ownership, lifecycle, health, uncertainty, poll jobs, raw access, and General Call policy. |
 | [`MCP45HVX1_HARDWARE_VALIDATION.md`](MCP45HVX1_HARDWARE_VALIDATION.md) | Hardware/HIL evidence procedure for address straps, POR/BOR, analog output, SHDN/WLAT, safe loads, and General Call isolation. |
 | [`MCP45HVX1_RELEASE_CHECKLIST.md`](MCP45HVX1_RELEASE_CHECKLIST.md) | Release gates for repository state, versioning, checks, packaging, CI, hardware evidence, and signoff. |
-| [`IDF_PORT.md`](IDF_PORT.md) | ESP-IDF component/example boundary, command parity, and build evidence rules. |
+| [`IDF_PORT.md`](IDF_PORT.md) | ESP-IDF example, duties of the application, and mapping of I2C errors. |
 
 Repository-wide user and release information lives in
 [`../README.md`](../README.md), [`../CHANGELOG.md`](../CHANGELOG.md), and

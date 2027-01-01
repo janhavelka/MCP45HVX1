@@ -7,6 +7,7 @@
    existing calls or says why there is none, and the rows together name every
    public call except the ones that belong to the driver alone.
 4. Every declared call has a definition.
+5. The console of the examples uses every public call, or one that does the same.
 
 The check then breaks its own input in memory. Each fault must be found.
 """
@@ -19,7 +20,8 @@ import re
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 HEADER = "include/MCP45HVX1/MCP45HVX1.h"
 SOURCE = "src/MCP45HVX1.cpp"
-TEST = "test/test_chip_model.cpp"
+TEST = "test/test_driver/test_chip_model.cpp"
+CONSOLE = "examples/common/Mcp45hvx1Console.cpp"
 CONSTANT_RE = re.compile(r"^static constexpr (?:uint8_t|size_t) (\w+)\s*=", re.MULTILINE)
 ROW_RE = re.compile(r'^\s*CONSTANT\((\w+), (?:0x[0-9A-F]+|\d+)U, "[^"]+"\)', re.MULTILINE)
 DEFINITION_RE = re.compile(
@@ -64,6 +66,19 @@ DRIVER_CALLS = set("""
     lastErrorMs lastError consecutiveFailures totalFailures totalSuccess hardwareStateUncertain
     hardwareStateUncertainError end probe pollJob getJobSnapshot jobActive
 """.split())
+
+# Calls that the console does not use, and the one that shows the same.
+SAME_IN_CONSOLE = {
+    "state": "getSettings", "driverState": "getSettings", "lastOkMs": "getSettings",
+    "lastErrorMs": "getSettings", "lastError": "getSettings", "consecutiveFailures": "getSettings",
+    "hardwareStateUncertain": "getSettings", "hardwareStateUncertainError": "getSettings",
+    "jobActive": "pollJob", "maxWiperCode": "getDeviceInfo", "defaultWiperCode": "getDeviceInfo",
+    "nominalResistanceOhms": "getDeviceInfo", "stepResistanceOhms": "getDeviceInfo",
+    "maxTerminalCurrentMilliAmps": "getDeviceInfo", "readTerminalStatus": "getTerminalMode",
+    "resetToDefaults": "restorePowerOnDefaults", "sanitizeTcon": "writeTcon",
+}
+# The errata are in docs/DEVICE_REFERENCE.md, and end() sends nothing.
+NOT_IN_CONSOLE = {"siliconErrataInfo", "end"}
 
 texts: dict[str, str] = {}
 
@@ -174,14 +189,22 @@ def check_definitions() -> int:
     return sum(declared.values())
 
 
+def check_console(public: set[str]) -> int:
+    used = set(re.findall(r"(?:chip\(\)\.|Driver::)(\w+)", without_comments(read(CONSOLE))))
+    compare("public calls in the console", public - NOT_IN_CONSOLE, used | {
+        name for name, other in SAME_IN_CONSOLE.items() if other in used})
+    return len(used)
+
+
 def check_all() -> str:
     public, header_code = public_calls()
     constants = check_constants()
     writers = check_writers(public, header_code)
     functions = check_chip_functions(public)
     definitions = check_definitions()
+    calls = check_console(public)
     return (f"{constants} constants, {writers} writing calls, {functions} chip functions, "
-            f"{definitions} definitions")
+            f"{definitions} definitions, {calls} calls in the console")
 
 
 def must_find(path: str, old: str, new: str, message: str) -> None:
@@ -224,6 +247,10 @@ def main() -> int:
         must_find(HEADER, r"^/// \| writeRegister\(\)", "/// | writeRegister(), writeTcon()",
                   "two rows")
         must_find(HEADER, r"^/// \| begin\(\)", "/// | begin(), recover()", "unknown ['recover']")
+        must_find(CONSOLE, r"chip\(\)\.invalidateDeviceState\(\)", "Status::Ok()",
+                  "missing ['invalidateDeviceState']")
+        must_find(CONSOLE, r"chip\(\)\.getTerminalMode\(", "chip().getSoftwareShutdown(",
+                  "missing ['getTerminalMode', 'readTerminalStatus']")
         must_find(SOURCE, r"^Status MCP45HVX1::readContinuous\(", "Status MCP45HVX1::other(",
                   "definition: ['readContinuous']")
     except CheckFailed as error:

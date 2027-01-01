@@ -8,14 +8,7 @@
 #include <type_traits>
 
 #include "MCP45HVX1/MCP45HVX1.h"
-#include "FakeMcp45hvx1.h"
-
-#include "Arduino.h"
-#include "Wire.h"
-
-TwoWire Wire;
-
-#include "examples/common/I2cTransport.h"
+#include "../FakeMcp45hvx1.h"
 
 using namespace MCP45HVX1;
 
@@ -340,9 +333,7 @@ Status startTestJob(Driver& dev, JobType type) {
 
 }  // namespace
 
-void setUp() {
-  Wire = TwoWire{};
-}
+void setUp() {}
 
 void tearDown() {}
 
@@ -2759,60 +2750,6 @@ void test_terminal_mode_and_terminal_bits_round_trip() {
   }
 }
 
-void test_example_transport_maps_wire_errors_and_read_only_transactions() {
-  Wire._clearEndTransmissionResult();
-  Wire._clearRequestFromOverride();
-  TEST_ASSERT_TRUE(transport::initWire(8, 9, 400000, 77));
-  TEST_ASSERT_EQUAL_UINT32(77u, Wire.getTimeOut());
-
-  const uint8_t byte = 0x55;
-  Wire._setEndTransmissionResult(2);
-  Status st = transport::wireWrite(0x3C, &byte, 1, 123, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_ERROR),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(123u, Wire.getTimeOut());
-
-  uint8_t rx[2] = {};
-  const uint8_t readData[2] = {0x00, 0x7F};
-  Wire._clearEndTransmissionResult();
-  Wire._setReadData(readData, sizeof(readData));
-  st = transport::wireWriteRead(0x3C, nullptr, 0, rx, sizeof(rx), 124, &Wire);
-  TEST_ASSERT_TRUE(st.ok());
-  TEST_ASSERT_EQUAL_HEX8(0x7F, rx[1]);
-  TEST_ASSERT_EQUAL_UINT32(124u, Wire.getTimeOut());
-
-  Wire._setRequestFromResult(1);
-  st = transport::wireWriteRead(0x3C, nullptr, 0, rx, sizeof(rx), 123, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_ERROR), static_cast<uint8_t>(st.code));
-  Wire._clearRequestFromOverride();
-
-  uint8_t tooLargeForStub[65] = {};
-  st = transport::wireWrite(0x3C, &byte, 1, 0, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
-  st = transport::wireWriteRead(0x3C, nullptr, 0, rx, sizeof(rx), 0, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
-  st = transport::wireWrite(0x3C, tooLargeForStub, sizeof(tooLargeForStub), 123, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
-  st = transport::wireWriteRead(0x3C, tooLargeForStub, sizeof(tooLargeForStub),
-                                rx, sizeof(rx), 123, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::INVALID_PARAM), static_cast<uint8_t>(st.code));
-
-  // A full MAX_COMMAND_CHUNK INC/DEC burst is what the core actually emits, so
-  // the transport must accept exactly that size, not just reject one more.
-  uint8_t fullChunk[cmd::MAX_COMMAND_CHUNK] = {};
-  Wire._clearEndTransmissionResult();
-  st = transport::wireWrite(0x3C, fullChunk, sizeof(fullChunk), 123, &Wire);
-  TEST_ASSERT_TRUE(st.ok());
-
-  // ESP32 Wire returns zero for several failures, including timeout; the
-  // adapter cannot infer an address NACK from the byte count alone.
-  Wire._setRequestFromResult(0);
-  st = transport::wireWriteRead(0x3C, nullptr, 0, rx, sizeof(rx), 123, &Wire);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::I2C_ERROR),
-                          static_cast<uint8_t>(st.code));
-  Wire._clearRequestFromOverride();
-}
-
 void test_startup_orders_from_current_and_requested_connections() {
   struct Case { uint8_t current; uint8_t target; bool tconFirst; };
   const Case cases[] = {
@@ -3550,65 +3487,6 @@ void test_chip_only_restart_then_step_and_read_only_recovery() {
   }
 }
 
-void test_wire_random_read_uses_repeated_start_and_distinct_addresses() {
-  const uint8_t tx = 0x0C;
-  const uint8_t data[] = {0, 0x45};
-  uint8_t rx[4] = {};
-  Wire._setReadData(data, sizeof(data));
-  TEST_ASSERT_TRUE(transport::wireWriteRead(0x3D, &tx, 1, rx, 2, 10, &Wire).ok());
-  TEST_ASSERT_FALSE(Wire.lastStop());
-  TEST_ASSERT_TRUE(Wire.lastReadRepeatedStart());
-  TEST_ASSERT_EQUAL_HEX8(0x3D, Wire.lastWriteAddress());
-  TEST_ASSERT_EQUAL_HEX8(0x3D, Wire.lastReadAddress());
-  TEST_ASSERT_EQUAL_UINT32(1, Wire.beginTransmissionCalls());
-  TEST_ASSERT_EQUAL_UINT32(1, Wire.endTransmissionCalls());
-  TEST_ASSERT_EQUAL_UINT32(1, Wire.requestFromCalls());
-  TEST_ASSERT_EQUAL_HEX8(0x45, rx[1]);
-
-  TEST_ASSERT_TRUE(transport::wireWrite(0, &tx, 1, 10, &Wire).ok());
-  TEST_ASSERT_TRUE(Wire.lastStop());
-  TEST_ASSERT_EQUAL_HEX8(0, Wire.lastWriteAddress());
-  TEST_ASSERT_TRUE(transport::wireWriteRead(0x3E, nullptr, 0, rx, 2, 10, &Wire).ok());
-  TEST_ASSERT_FALSE(Wire.lastReadRepeatedStart());
-  TEST_ASSERT_EQUAL_HEX8(0x3E, Wire.lastReadAddress());
-  TEST_ASSERT_EQUAL_UINT32(2, Wire.beginTransmissionCalls());
-  TEST_ASSERT_EQUAL_UINT32(2, Wire.endTransmissionCalls());
-
-  const uint8_t shortData[] = {0x69};
-  Wire._setReadData(shortData, sizeof(shortData));
-  TEST_ASSERT_EQUAL_UINT8(Err::I2C_ERROR,
-                         transport::wireWriteRead(0x3C, &tx, 1, rx, 4, 10, &Wire).code);
-  TEST_ASSERT_EQUAL_INT(1, Wire.available());
-  TEST_ASSERT_EQUAL_HEX8(0x69, Wire.read());
-  TEST_ASSERT_EQUAL_INT(0, Wire.available());
-  TEST_ASSERT_EQUAL_INT(-1, Wire.read());
-
-  Wire._setEndTransmissionResult(3);
-  const uint32_t requestsBefore = Wire.requestFromCalls();
-  TEST_ASSERT_EQUAL_UINT8(Err::I2C_NACK_DATA,
-                         transport::wireWriteRead(0x3C, &tx, 1, rx, 2, 10, &Wire).code);
-  TEST_ASSERT_EQUAL_UINT32(requestsBefore, Wire.requestFromCalls());
-  TEST_ASSERT_FALSE(Wire.lastStop());
-}
-
-void test_esp32_wire_ambiguous_nack_preserves_uncertainty() {
-  FakeBus bus;
-  Config cfg = makeConfig(bus);
-  cfg.i2cWrite = [](uint8_t addr, const uint8_t* data, size_t len,
-                    uint32_t timeoutMs, void*) -> Status {
-    return transport::wireWrite(addr, data, len, timeoutMs, &Wire);
-  };
-  Driver dev;
-  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
-  Wire._setEndTransmissionResult(2);
-  const Status st = dev.writeWiper(0x33);
-  TEST_ASSERT_EQUAL_UINT8(Err::I2C_ERROR, st.code);
-  TEST_ASSERT_EQUAL_INT32(2, st.detail);
-  TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
-  TEST_ASSERT_FALSE(dev.getSettings().cachedWiperKnown);
-  TEST_ASSERT_EQUAL_UINT32(1, Wire.endTransmissionCalls());
-}
-
 void runChipModelTests();  // test_chip_model.cpp
 void runBusTests();         // test_bus.cpp
 
@@ -3633,8 +3511,6 @@ int main() {
   RUN_TEST(test_a1_capture_of_an_acknowledged_peer_write);
   RUN_TEST(test_callback_clock_rollover_preserves_health_and_job_progress);
   RUN_TEST(test_chip_only_restart_then_step_and_read_only_recovery);
-  RUN_TEST(test_wire_random_read_uses_repeated_start_and_distinct_addresses);
-  RUN_TEST(test_esp32_wire_ambiguous_nack_preserves_uncertainty);
 
   RUN_TEST(test_status_ok_and_error);
   RUN_TEST(test_command_constants);
@@ -3720,7 +3596,6 @@ int main() {
   RUN_TEST(test_zero_step_job_does_not_publish_a_stale_snapshot);
   RUN_TEST(test_general_call_disabled_reports_unsupported_even_when_offline);
   RUN_TEST(test_terminal_mode_and_terminal_bits_round_trip);
-  RUN_TEST(test_example_transport_maps_wire_errors_and_read_only_transactions);
 
   runChipModelTests();
   runBusTests();

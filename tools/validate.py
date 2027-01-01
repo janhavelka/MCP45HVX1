@@ -5,7 +5,6 @@ import os
 import shutil
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -40,38 +39,19 @@ def main() -> int:
     run([python, "tools/test_contract_tools.py"])
     run([python, "tools/run_hil_mcp45hvx1.py", "--parser-self-test"])
     run([python, "scripts/generate_version.py", "check"])
-    obj = os.devnull
 
     if shutil.which("g++"):
         run([
-            "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror=return-type",
-            "-Iinclude", "-c", "src/MCP45HVX1.cpp", "-o", obj
+            "g++", "-std=c++17", "-Wall", "-Wextra", "-Wpedantic", "-Werror", "-Iinclude", "-fsyntax-only",
+            "src/MCP45HVX1.cpp", "examples/common/Mcp45hvx1Console.cpp",
+            "examples/common/testkit/testkit_console.cpp",
         ])
-        run([
-            "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror=return-type",
-            "-I.", "-Iinclude", "-Iexamples", "-Itest/stubs", "-c",
-            "examples/01_basic_bringup_cli/main.cpp", "-o", obj
-        ])
-        run([
-            "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror=return-type",
-            "-DMCP45HVX1_CLI_ENABLE_COLOR=0", "-DMCP45HVX1_CLI_COLOR_DEFAULT=0",
-            "-I.", "-Iinclude", "-Iexamples", "-Itest/stubs", "-c",
-            "examples/01_basic_bringup_cli/main.cpp", "-o", obj
-        ])
-        with tempfile.TemporaryDirectory(prefix="mcp45hvx1-cli-") as tmp:
-            cli_test = str(Path(tmp) / ("cli-test.exe" if os.name == "nt" else "cli-test"))
-            run([
-                "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror=return-type",
-                "-I.", "-Iinclude", "-Iexamples", "-Itest/stubs",
-                "tests/test_arduino_cli.cpp", "src/MCP45HVX1.cpp", "-o", cli_test,
-            ])
-            run([cli_test])
     else:
         print("SKIP: g++ not found")
 
     pio = platformio_command()
     if pio:
-        run([*pio, "test", "-e", "native"])
+        run([*pio, "test", "-e", "native", "-e", "native_console"])
         run([*pio, "run", "-e", "esp32s3dev"])
         run([*pio, "run", "-e", "esp32s2dev"])
     else:

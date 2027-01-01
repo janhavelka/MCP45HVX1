@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-#include "FakeMcp45hvx1.h"
+#include "../FakeMcp45hvx1.h"
 #include "MCP45HVX1/MCP45HVX1.h"
 #include "common/Mcp45hvx1Bus.h"
 

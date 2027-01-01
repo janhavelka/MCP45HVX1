@@ -70,7 +70,6 @@
       ".github/**",
       ".pio/**",
       "test/**",
-      "tests/**",
       "tools/**",
       "docs/**/*.pdf",
       "*.tar.gz",

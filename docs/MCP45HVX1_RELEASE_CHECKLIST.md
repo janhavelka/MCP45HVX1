@@ -52,8 +52,8 @@ version references before validating the complete candidate.
 python tools/validate.py
 ```
 
-Check the contract, artifact and version guards, parser and tooling tests,
-standalone core and CLI compiles, CLI regressions, native tests and Arduino
+Check the contract, artifact and version guards, tooling tests, the standalone
+compile of core and console, the tests of driver and console and the Arduino
 ESP32-S3/S2 builds. Record skipped steps and resolve failures before tagging.
 
 Run both Doxygen checks separately. Warnings are fatal.
@@ -63,15 +63,16 @@ doxygen Doxyfile.api
 doxygen Doxyfile
 ```
 
-If `idf.py` is installed, run the following builds in a clean, temporary copy
-of the same candidate outside the packaging checkout. PlatformIO exports
-`examples/**`, so generated ESP-IDF files there could enter the archive.
+If ESP-IDF is installed, run the following builds with the versions of CI in a
+clean, temporary copy of the same candidate outside the packaging checkout.
+PlatformIO exports `examples/**`, so generated ESP-IDF files there could enter
+the archive.
 Record local build logs or, if `idf.py` is unavailable, cite the ESP-IDF
 matrix jobs from CI.
 
 ```bash
-idf.py -C examples/espidf_basic set-target esp32s2 build
-idf.py -C examples/espidf_basic set-target esp32s3 build
+idf.py -C examples/esp_idf/basic set-target esp32s2 build
+idf.py -C examples/esp_idf/basic set-target esp32s3 build
 ```
 
 ## 4. Inspect The Package
@@ -89,7 +90,7 @@ Compare every member with the export rules in `library.json`. Require all
 public headers under `include/MCP45HVX1/`, `src/MCP45HVX1.cpp`,
 `platformio.ini` and its pre/post hook `scripts/generate_version.py`.
 Require the generator's inputs `library.json`, `idf_component.yml` and `Doxyfile`.
-Reject unexpected scripts, PDFs, `test/`, `tests/`, `tools/`, `.github/`,
+Reject unexpected scripts, PDFs, `test/`, `tools/`, `.github/`,
 caches and build output, including inside examples.
 
 After the member check passes, unpack that archive into a fresh empty

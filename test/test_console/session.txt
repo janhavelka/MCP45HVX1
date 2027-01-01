@@ -1,0 +1,382 @@
+[I] library=MCP45HVX1 lib_version=2.0.0
+[I] commit=0123456789abcdef0123456789abcdef01234567 clean=yes
+[I] framework=pc fw_version=1 target=host board=a1b2c3 start_writes=none
+[I] init: OK (0), detail=0, effect=none
+> help
+=== MCP45HVX1 CLI Help ===
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[output]
+  read                             - [read] Wiper with position and nominal ohms, terminals
+  wiper                            - [read] Read the wiper
+  wiper <code:0..255> confirm      - [load] Move the wiper, 0 is at B. MCP45HV31: 0..127
+  wiper <zero|mid|max> confirm     - [load] Move the wiper to B, to the middle, to A
+  frac <0.0000..1.0000> confirm    - [load] Move the wiper, 0 is at B, 1 at A
+  inc <steps:1..255> confirm       - [load] Move the wiper towards A, it stops there
+  dec <steps:1..255> confirm       - [load] Move the wiper towards B, it stops there
+  tcon                             - [read] Read what connects the terminals
+  tcon <value:0..255> confirm      - [load] 8: no shutdown, 4: A, 2: W, 1: B
+  term <a|w|b> <on|off> confirm    - [load] Connect or open one terminal
+  mode <pot|bw|aw|float|shutdown> confirm - [load] All on, only B-W, only A-W, W open, shutdown
+  shutdown <on|off> confirm        - [load] On: A open and W at B, by TCON
+  defaults confirm                 - [load] Wiper to the middle, then all terminals on
+  set <wiper:0..255> <tcon:0..255> confirm - [load] Open all, move the wiper, then TCON
+  off                              - [setting] Open A, W and B, works in every state
+[chip]
+  init                             - [setting] Start the driver with addr, variant, rab. Only reads
+  config                           - [read] Read both registers
+  settings                         - [cached] What the driver remembers, the chip may differ
+  info                             - [cached] Places, resistance and limits of the part in use
+  variant                          - [cached] Selected part and the one in use
+  variant <hv31|hv51|7|8>          - [cached] Select the part for init
+  rab                              - [cached] Selected resistance and the one in use
+  rab <5k|10k|50k|100k>            - [cached] Select the resistance for init
+  recover                          - [read] Read both registers, the driver trusts them again
+  invalidate                       - [setting] Tell the driver that the chip may have restarted
+  health                           - [cached] Counters and last errors of the driver
+[registers]
+  reg <reg:0..4>                   - [read] 0: wiper, 4: TCON, no others
+  reg <reg:0..4> <count:1..32>     - [read] Many reads in one transfer
+  last                             - [read] Read the register that was used last
+  wreg <reg:0..4> <value:0..255> confirm - [load] Write one register
+  send <commands:hex 1..64> confirm - [load] Many commands in one transfer
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <addr:0x3C..0x3F>           - [cached] Select the address for init
+  gc wiper <code:0..255> confirm   - [bus] General call: move the wiper
+  gc tcon <value:0..255> confirm   - [bus] General call: write TCON
+  gc inc confirm                   - [bus] General call: one step towards A
+  gc dec confirm                   - [bus] General call: one step towards B
+  busrecover confirm               - [bus] Free a stuck bus
+[tests]
+  stress <count:1..100000>         - [read] Many reads, one row for 100
+  stress mix <count:1..100000> confirm - [load] Many writes of both registers, all terminals open
+  selftest                         - [read] All calls that read
+  selftest output confirm          - [load] All calls that write, then the old values
+[I] help: OK (0), detail=0, effect=none
+> help output
+=== MCP45HVX1 CLI Help ===
+[output]
+  read                             - [read] Wiper with position and nominal ohms, terminals
+  wiper                            - [read] Read the wiper
+  wiper <code:0..255> confirm      - [load] Move the wiper, 0 is at B. MCP45HV31: 0..127
+  wiper <zero|mid|max> confirm     - [load] Move the wiper to B, to the middle, to A
+  frac <0.0000..1.0000> confirm    - [load] Move the wiper, 0 is at B, 1 at A
+  inc <steps:1..255> confirm       - [load] Move the wiper towards A, it stops there
+  dec <steps:1..255> confirm       - [load] Move the wiper towards B, it stops there
+  tcon                             - [read] Read what connects the terminals
+  tcon <value:0..255> confirm      - [load] 8: no shutdown, 4: A, 2: W, 1: B
+  term <a|w|b> <on|off> confirm    - [load] Connect or open one terminal
+  mode <pot|bw|aw|float|shutdown> confirm - [load] All on, only B-W, only A-W, W open, shutdown
+  shutdown <on|off> confirm        - [load] On: A open and W at B, by TCON
+  defaults confirm                 - [load] Wiper to the middle, then all terminals on
+  set <wiper:0..255> <tcon:0..255> confirm - [load] Open all, move the wiper, then TCON
+  off                              - [setting] Open A, W and B, works in every state
+[I] help: OK (0), detail=0, effect=none
+> version
+  library: MCP45HVX1
+  lib_version: 2.0.0
+  commit: 0123456789abcdef0123456789abcdef01234567
+  clean: yes
+  framework: pc
+  fw_version: 1
+  target: host
+  board: a1b2c3
+  chip: MCP45HVX1
+  start_writes: none
+[I] version: OK (0), detail=0, effect=none
+> status
+  state: READY
+  wiper or terminals unproven: no
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> result
+[E] result: NO_RESULT (-), detail=0, effect=none, no such command has finished since the start
+> color off
+[I] color: OK (0), detail=0, effect=none
+> read
+  wiper: 33
+  position: 0.1294
+  B to W, nominal: 1294 ohm
+  A to W, nominal: 8706 ohm
+  tcon: 0xfd
+  mode: float
+  bit of A: on
+  bit of W: off
+  bit of B: on
+[I] read: OK (0), detail=0, effect=none
+> wiper
+  wiper: 33
+  position: 0.1294
+  B to W, nominal: 1294 ohm
+  A to W, nominal: 8706 ohm
+[I] wiper: OK (0), detail=0, effect=none
+> wiper 100
+[W] would change: the output of the chip changes, and with it what is connected to A, W and B
+[W] type: wiper 100 confirm
+[E] wiper: CONFIRM_MISSING (-), detail=0, effect=none, nothing was sent
+> wiper 100 confirm
+  wiper: 100
+  tcon: 0xfd
+[I] wiper: OK (0), detail=0, effect=changed, verified=yes
+> wiper mid confirm
+  wiper: 127
+  tcon: 0xfd
+[I] wiper: OK (0), detail=0, effect=changed, verified=yes
+> frac 0.25 confirm
+  wiper: 64
+  tcon: 0xfd
+[I] frac: OK (0), detail=0, effect=changed, verified=yes
+> inc 4 confirm
+  wiper: 68
+  tcon: 0xfd
+[I] inc: OK (0), detail=0, effect=changed, verified=yes
+> dec 70 confirm
+  wiper: 0
+  tcon: 0xfd
+[I] dec: OK (0), detail=0, effect=changed, verified=yes
+> tcon
+  tcon: 0xfd
+  mode: float
+  bit of A: on
+  bit of W: off
+  bit of B: on
+[I] tcon: OK (0), detail=0, effect=none
+> tcon 0xFB confirm
+  wiper: 0
+  tcon: 0xfb
+[I] tcon: OK (0), detail=0, effect=changed, verified=yes
+> term b off confirm
+  wiper: 0
+  tcon: 0xfa
+[I] term: OK (0), detail=0, effect=changed, verified=yes
+> mode pot confirm
+  wiper: 0
+  tcon: 0xff
+[I] mode: OK (0), detail=0, effect=changed, verified=yes
+> shutdown on confirm
+  wiper: 0
+  tcon: 0xf7
+[I] shutdown: OK (0), detail=0, effect=changed, verified=yes
+> shutdown off confirm
+  wiper: 0
+  tcon: 0xff
+[I] shutdown: OK (0), detail=0, effect=changed, verified=yes
+> defaults confirm
+  wiper: 127
+  tcon: 0xff
+[I] defaults: OK (0), detail=0, effect=changed, verified=yes
+> set 33 0xFD confirm
+[I] set: OK (0), detail=0, effect=changed, verified=yes
+> config
+  wiper: 33
+  tcon: 0xfd
+[I] config: OK (0), detail=0, effect=none
+> off
+[I] off: OK (0), detail=0, effect=changed, verified=yes
+> config
+  wiper: 33
+  tcon: 0xf8
+[I] config: OK (0), detail=0, effect=none
+> settings
+  wiper: 33
+  tcon: 0xf8
+  pointer: 0x04
+[I] settings: OK (0), detail=0, effect=none
+> invalidate
+[I] invalidate: OK (0), detail=0, effect=none
+> status
+  state: READY
+  wiper or terminals unproven: yes
+  job: none
+[I] status: OK (0), detail=0, effect=none
+> recover
+[I] recover: OK (0), detail=0, effect=none
+> info
+  variant: hv51
+  rab: 10k
+  taps: 256
+  wiper after power on: 127
+  one step, nominal: 39.216 ohm
+  most current of a terminal: 12.500 mA
+[I] info: OK (0), detail=0, effect=none
+> variant
+  for the next init: hv51
+  used: hv51
+[I] variant: OK (0), detail=0, effect=none
+> variant hv31
+  for the next init: hv31
+  used: hv51
+[I] variant: OK (0), detail=0, effect=none
+> rab
+  for the next init: 10k
+  used: 10k
+[I] rab: OK (0), detail=0, effect=none
+> rab 50k
+  for the next init: 50k
+  used: 10k
+[I] rab: OK (0), detail=0, effect=none
+> addr
+  for the next init: 0x3c
+  used: 0x3c
+[I] addr: OK (0), detail=0, effect=none
+> addr 0x3D
+  for the next init: 0x3d
+  used: 0x3c
+[I] addr: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=none
+> info
+  variant: hv31
+  rab: 50k
+  taps: 128
+  wiper after power on: 63
+  one step, nominal: 393.701 ohm
+  most current of a terminal: 6.500 mA
+[I] info: OK (0), detail=0, effect=none
+> wiper 128 confirm
+[E] wiper: INVALID_PARAM (5), detail=128, effect=none, Wiper code exceeds configured resolution
+> wiper max confirm
+  wiper: 127
+  tcon: 0xff
+[I] wiper: OK (0), detail=0, effect=changed, verified=yes
+> addr 0x3C
+  for the next init: 0x3c
+  used: 0x3d
+[I] addr: OK (0), detail=0, effect=none
+> variant hv51
+  for the next init: hv51
+  used: hv31
+[I] variant: OK (0), detail=0, effect=none
+> rab 10k
+  for the next init: 10k
+  used: 50k
+[I] rab: OK (0), detail=0, effect=none
+> init
+[I] init: OK (0), detail=0, effect=none
+> reg 4
+  value: 0xf8
+[I] reg: OK (0), detail=0, effect=none
+> reg 0 4
+  values: 21212121
+[I] reg: OK (0), detail=0, effect=none
+> reg 2
+  value: not read
+[E] reg: INVALID_PARAM (5), detail=0, effect=none, Register address is reserved
+> last
+  value: 0x21
+[I] last: OK (0), detail=0, effect=none
+> wreg 0 100 confirm
+  wiper: 100
+  tcon: 0xf8
+[I] wreg: OK (0), detail=0, effect=changed, verified=yes
+> send 00640440ff confirm
+  wiper: 101
+  tcon: 0xff
+[I] send: OK (0), detail=0, effect=changed, verified=yes
+> send 0064044 confirm
+[E] send: BAD_ARGUMENT (-), detail=1, effect=none, usage: send <commands:hex 1..64> confirm
+> scan
+[I] scan: accepted, limit_ms=60000, cancel stops it
+  0x3c
+  0x3d
+[I] scan: OK (0), detail=0, effect=none, found=2
+> probe
+  answers at: 0x3c
+  used as: hv51
+  identity: none
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x3D
+  answers at: 0x3d
+[I] probe: OK (0), detail=0, effect=none
+> probe 0x50
+[E] probe: I2C_NACK_ADDR (11), detail=-1, effect=none, Nobody answers at this address
+> gc wiper 100 confirm
+  wiper: 100
+  tcon: 0xff
+[I] gc wiper: OK (0), detail=0, effect=changed, verified=yes
+> gc tcon 0xF8 confirm
+  wiper: 100
+  tcon: 0xf8
+[I] gc tcon: OK (0), detail=0, effect=changed, verified=yes
+> gc inc confirm
+  wiper: 101
+  tcon: 0xf8
+[I] gc inc: OK (0), detail=0, effect=changed, verified=yes
+> gc dec confirm
+  wiper: 100
+  tcon: 0xf8
+[I] gc dec: OK (0), detail=0, effect=changed, verified=yes
+> busrecover confirm
+[I] busrecover: OK (0), detail=0, effect=changed, verified=yes
+> stress 200
+[I] stress: accepted, limit_ms=21000, cancel stops it
+  1: 100 to 100, failed 0 of 100
+  101: 100 to 100, failed 0 of 100
+[I] stress: OK (0), detail=0, effect=none, ok=200, failed=0
+> stress 100000
+[I] stress: accepted, limit_ms=10001000, cancel stops it
+>> status
+  state: READY
+  wiper or terminals unproven: no
+  job: stress
+[I] status: OK (0), detail=0, effect=none
+> >> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=stress
+> 
+  1: 100 to 100, failed 0 of 43
+[E] stress: CANCELLED (-), detail=0, effect=none, ok=43, failed=0, stopped by cancel
+> stress mix 100 confirm
+[I] stress mix: accepted, limit_ms=27000, cancel stops it
+  1: 1 to 254, failed 0 of 100
+[I] stress mix: OK (0), detail=0, effect=changed, restored=yes, ok=100, failed=0
+> stress mix 1000 confirm
+[I] stress mix: accepted, limit_ms=252000, cancel stops it
+>> off
+  1: 29 to 248, failed 0 of 9
+[E] stress mix: CANCELLED (-), detail=0, effect=changed, restored=yes, ok=9, failed=0, stopped by off
+> 
+[I] off: OK (0), detail=0, effect=changed, verified=yes
+> selftest
+[I] selftest: accepted, limit_ms=10000, cancel stops it
+  probe
+  repeated
+  decoding
+  jobs
+[I] selftest: OK (0), detail=0, effect=none
+> selftest output confirm
+[I] selftest: accepted, limit_ms=20000, cancel stops it
+  places
+  steps
+  commands
+  write-jobs
+  terminals
+[I] selftest: OK (0), detail=0, effect=changed, restored=yes
+> config
+  wiper: 100
+  tcon: 0xf8
+[I] config: OK (0), detail=0, effect=none
+> cancel
+[I] cancel: OK (0), detail=0, effect=none, stopped=none
+> health
+  state: READY
+  online: yes
+  failures in a row: 0
+  total_failed: 0
+  total_ok: 1212
+  last good transfer at: 2834 ms
+  last failed transfer at: 0 ms
+  last failure: OK
+  last_detail: 0
+  why unproven: OK
+  unproven_detail: 0
+[I] health: OK (0), detail=0, effect=none
+> 

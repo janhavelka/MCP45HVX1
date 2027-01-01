@@ -5,7 +5,7 @@ from __future__ import annotations
 import importlib.util
 import io
 import pathlib
-import re
+import os
 import runpy
 import shutil
 import subprocess
@@ -17,44 +17,12 @@ from unittest.mock import patch
 import check_cli_contract as cli
 import check_core_timing_guard as timing
 import check_idf_example_contract as idf
-from contract_common import check_argument_contract, function_body, function_definition, strip_non_code
+from contract_common import strip_non_code
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 
 
 class ContractToolTests(unittest.TestCase):
-    @unittest.skipUnless(shutil.which("g++"), "g++ is required for native IDF console behavior tests")
-    def test_native_idf_console_and_parsers(self) -> None:
-        source = (ROOT / "examples/espidf_basic/main/main.cpp").read_text(encoding="utf-8")
-        line_length = re.search(r"constexpr size_t LINE_LEN\s*=\s*\d+U?;", source)
-        console_state = re.search(r"struct ConsoleInput\s*\{.*?\n\};", source, re.DOTALL)
-        self.assertIsNotNone(line_length, "missing IDF line length constant")
-        self.assertIsNotNone(console_state, "missing IDF console input state")
-        functions = ("trim", "mapI2c", "parseU32Bounded", "parseFloatArg", "parseFloatRangeArg",
-                     "parseBoolArg", "parseResolutionText", "parseResistance", "parseTerminalMode",
-                     "isBlankArg", "requireNoArgs")
-        extracted = [line_length.group()]
-        extracted.extend(function_definition(source, name, "ESP-IDF CLI") for name in functions)
-        extracted.extend((console_state.group(), function_definition(source, "pollConsole", "ESP-IDF CLI")))
-        # Compile the actual preset branch, including its argument guard and
-        # write call. Wrap its balanced body without copying the calculation.
-        handler = function_body(source, "handleCommand", "ESP-IDF CLI")
-        preset = re.search(r'\bif\s*\(strcmp\(cmd, "zero"\).*?\{', handler)
-        self.assertIsNotNone(preset, "missing IDF zero/mid/max dispatch branch")
-        extracted.append(function_definition(
-            "void dispatchPreset(const char* cmd, const char* args) " + handler[preset.end() - 1:],
-            "dispatchPreset", "ESP-IDF CLI preset",
-        ))
-        with tempfile.TemporaryDirectory(prefix="mcp45hvx1-idf-console-") as tmp:
-            workspace = pathlib.Path(tmp)
-            (workspace / "idf_console_under_test.h").write_text("\n".join(extracted), encoding="utf-8")
-            executable = workspace / "idf-console-test.exe"
-            subprocess.run([
-                "g++", "-std=c++17", "-Wall", "-Wextra", "-Werror", "-Iinclude", f"-I{workspace}",
-                "tests/test_idf_console.cpp", "-o", str(executable),
-            ], cwd=ROOT, check=True, timeout=60)
-            subprocess.run([str(executable)], cwd=ROOT, check=True, timeout=10)
-
     def test_literals_and_comments_cannot_hide_framework_calls(self) -> None:
         sources = (
             'const char* url = "https://x/y"; millis();',
@@ -121,41 +89,45 @@ class ContractToolTests(unittest.TestCase):
             self.assertNotIn(token, code)
         self.assertNotIn("millis", strip_non_code("mi/**/llis()"))
 
-    def test_missing_functions_have_an_explicit_diagnostic(self) -> None:
-        for name in ("handleGeneralCall", "handleCommand"):
-            with self.subTest(name=name), redirect_stdout(io.StringIO()) as output:
-                with self.assertRaises(SystemExit) as failure:
-                    function_body(f"void renamed() {{}}\n{name}();", name, "Example")
-                self.assertEqual(failure.exception.code, 1)
-                self.assertIn(f"missing {name}() definition", output.getvalue())
-
-    def test_function_body_does_not_absorb_later_handlers(self) -> None:
-        source = 'void first() { puts("}"); /* } */ if (true) { ok(); } }\nvoid second() { bad(); }'
-        body = function_body(source, "first", "Example")
-        self.assertIn("ok()", body)
-        self.assertNotIn("bad()", body)
-
-    def test_cli_propagates_nonzero_idf_contract_result(self) -> None:
-        with patch.object(idf, "main", return_value=7), redirect_stdout(io.StringIO()) as output:
-            self.assertEqual(cli.main(), 7)
-        self.assertNotIn("CLI contract PASSED", output.getvalue())
-
-    def test_argument_guards_and_mode_aliases_are_enforced_in_both_examples(self) -> None:
-        for path, variable, mode_parser in (
-            ("examples/01_basic_bringup_cli/main.cpp", "command", "parseMode"),
-            ("examples/espidf_basic/main/main.cpp", "cmd", "parseTerminalMode"),
-        ):
-            source = (ROOT / path).read_text(encoding="utf-8")
-            check_argument_contract(source, path, variable, mode_parser)
-            for before, after, diagnostic in (
-                ("requireNoArgs(", "removedGuard(", "requireNoArgs"),
-                ('"rheostat_bw"', '"changed_alias"', "terminal-mode aliases differ"),
-                ("void handleCommand(", "void renamedCommand(", "missing handleCommand() definition"),
-            ):
-                with self.subTest(path=path, mutation=before), redirect_stdout(io.StringIO()) as output:
+    def test_a_broken_example_is_found(self) -> None:
+        main = "examples/01_basic_bringup_cli/main.cpp"
+        idf_main = "examples/esp_idf/basic/main/main.cpp"
+        console = "examples/common/Mcp45hvx1Console.cpp"
+        faults = (
+            (cli, main, "console.poll();", "", "must run the shared console"),
+            (cli, main, "console.start();", "console.start();\n  Wire.begin();", "must use the shared bus"),
+            (cli, main, "console.start();", "console.start();\n  while (!Serial) {}", "must not wait for Serial"),
+            (cli, console, "namespace {\n", "namespace {\n// TODO later\n", "mark of open work"),
+            (cli, "platformio.ini", "monitor_dtr = 1\n", "", "needs monitor_dtr = 1"),
+            (cli, "platformio.ini", "monitor_rts = 0\n", "monitor_rts = 1\n", "must have monitor_rts = 0"),
+            (cli, "README.md", "does not include a shared-bus mutex", "has a mutex", "README must say"),
+            (idf, idf_main, 'extern "C" void app_main()', "void app_main()", "app_main"),
+            (idf, idf_main, '#include "BoardConfig.h"', '#include <Arduino.h>', "Arduino token"),
+            (idf, console, "namespace {\n", "namespace {\nString name;\n", "Arduino token"),
+            (idf, "examples/esp_idf/basic/sdkconfig.defaults.esp32s2", "CONFIG_ESP_CONSOLE_USB_CDC=y", "", "missing token"),
+            (idf, ".github/workflows/ci.yml", "v6.1", "v6.0", "missing token"),
+            (idf, "idf_component.yml", ">=5.5.5", ">=5.4", "missing token"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for name in ("examples", "docs", ".github"):
+                shutil.copytree(ROOT / name, root / name, ignore=shutil.ignore_patterns("*.pdf", "build*", "managed_components"))
+            for name in ("README.md", "platformio.ini", "CMakeLists.txt", "idf_component.yml"):
+                shutil.copyfile(ROOT / name, root / name)
+            for check, name, before, after, message in faults:
+                path = root / name
+                good = path.read_text(encoding="utf-8")
+                self.assertTrue(before in good, f"{name} has no {before!r}")
+                path.write_text(good.replace(before, after, 1), encoding="utf-8")
+                with self.subTest(name=name, before=before), patch.object(check, "ROOT", root), \
+                        redirect_stdout(io.StringIO()) as output:
                     with self.assertRaises(SystemExit):
-                        check_argument_contract(source.replace(before, after), path, variable, mode_parser)
-                    self.assertIn(diagnostic, output.getvalue())
+                        check.main()
+                    self.assertIn(message, output.getvalue())
+                path.write_text(good, encoding="utf-8")
+            for check in (cli, idf):
+                with patch.object(check, "ROOT", root), redirect_stdout(io.StringIO()):
+                    self.assertEqual(check.main(), 0)
 
 
 class VersionScriptTests(unittest.TestCase):
@@ -185,6 +157,25 @@ class VersionScriptTests(unittest.TestCase):
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         self.assertEqual(self.contents(), before)
+
+    def git(self, *args: str) -> str:
+        # Names of this call only. The folder is a repository of its own and has no signing and no hooks.
+        environment = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        return subprocess.run(["git", "-c", "user.name=test", "-c", "user.email=test@example.invalid", *args],
+                              cwd=self.root, env=environment, capture_output=True, text=True, check=True).stdout.strip()
+
+    def test_git_state_is_only_told_when_git_knows_it(self) -> None:
+        info = runpy.run_path(str(self.script))["_get_git_info"]
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "first")
+        commit = self.git("rev-parse", "HEAD")
+        self.assertEqual(len(commit), 40)
+        self.assertEqual(info(self.root), (commit, "clean"))
+        self.header.write_text("changed\n", encoding="utf-8")
+        self.assertEqual(info(self.root), (commit, "dirty"))
+        (self.root / ".git/index").write_bytes(b"damaged")  # git status fails and prints nothing
+        self.assertEqual(info(self.root), (commit, "unknown"))
 
     def test_check_is_read_only_and_sync_preserves_manifest_newline(self) -> None:
         manifest = self.root / "idf_component.yml"

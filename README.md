@@ -47,31 +47,31 @@ lib_deps =
 
 ## Quick Start
 
-This read-only Arduino-ESP32 sketch uses the example adapter. Copy
-`examples/common/I2cTransport.h` from the same revision as the driver
-into your sketch directory. The adapter requires a Wire buffer of at least
-64 bytes. Adapt GPIO 8 (SDA), GPIO 9 (SCL), the address and resolution to
-your board. Ensure power and control pins are stable before initialization.
+This Arduino-ESP32 sketch only reads the chip. Copy `Mcp45hvx1Bus.h` and the
+folder `testkit/` from `examples/common/` of the same revision into your sketch
+directory. They also work on ESP-IDF. Adapt GPIO 8 (SDA), GPIO 9 (SCL), the
+address and the resolution to your board. Ensure power and control pins are
+stable before initialization.
 
 ```cpp
 #include <Arduino.h>
 #include <Wire.h>
 #include "MCP45HVX1/MCP45HVX1.h"
-#include "I2cTransport.h"
+#include "Mcp45hvx1Bus.h"
+#include "testkit/testkit_i2c_port.h"
 
+testkit::BoardI2c bus;
 MCP45HVX1::MCP45HVX1 pot;
 
 void setup() {
   Serial.begin(115200);
-  if (!Wire.begin(8, 9)) {
+  if (bus.begin(8, 9) != 0) {
     Serial.println("I2C setup failed");
     return;
   }
 
   MCP45HVX1::Config cfg;
-  cfg.i2cWrite = transport::wireWrite;
-  cfg.i2cWriteRead = transport::wireWriteRead;
-  cfg.i2cUser = &Wire;
+  mcp45hvx1_bus::connect(cfg, bus);
   cfg.i2cAddress = 0x3C;
   cfg.resolution = MCP45HVX1::Resolution::Bits8;  // MCP45HV51
 
@@ -129,9 +129,9 @@ enabled by `writeInitialWiper` or `writeInitialTcon`. Both default to false.
 sets `hardwareStateUncertain()`. The driver never repeats it. Read the register,
 write it again or call `recover()` before relying on it. Until then wiper steps
 return `STATE_UNKNOWN`. A callback that refuses a transfer before the bus must
-return a local code such as `BUSY` or `UNSUPPORTED`. A failed addressed read can leave the selected register
-unknown. In that case `readLastAddress()` can return a byte, but cannot update
-either cache or verify a pending write.
+return a local code such as `BUSY` or `UNSUPPORTED`. A failed addressed read can
+leave the selected register unknown. In that case `readLastAddress()` can return
+a byte, but cannot update either cache or verify a pending write.
 
 **Restart of the chip.** If only the chip loses its supply, the wiper goes to
 half scale and all terminals are connected, and nothing reports it. One read
@@ -179,40 +179,89 @@ both tables with the code.
 | §7.7 | Decrement, single and continuous, with other commands after it | `decrementWiper()`, `startDecrementWiperJob()`, `sendCommands()` |
 | §8.2 | Software reset of the interface | `resetI2cState()` with the board's `Config::busReset` |
 
-## ESP32 diagnostic examples
+## Examples
 
-`examples/01_basic_bringup_cli` uses Arduino. `examples/espidf_basic` is a
-native ESP-IDF application. Both default to GPIO 8/9 at 400 kHz and MCP45HV51.
-Check the board wiring and bus speed. For MCP45HV31, select `variant hv31`
-or `res 7` and confirm with `state` before issuing writes. The examples
-cannot identify the fitted part automatically.
+One diagnostic console for both frameworks: `examples/01_basic_bringup_cli` for
+Arduino and `examples/esp_idf/basic` for ESP-IDF. It is a diagnostic tool, not a
+production bus manager: it owns the bus and does not include a shared-bus mutex.
+Pins, address and part stand in `examples/common/BoardConfig.h`, by default GPIO 8
+and 9, 0x3C and MCP45HV51. See [examples/README.md](examples/README.md) for the start
+and a first session.
 
-Start with `help`, `cfg`, `state`, `read` or `selftest safe`. Use
-`help <command>` or `? <command>` for the safety classification, aliases,
-syntax and examples. Help lookup never performs the selected operation.
-`color off` disables ANSI output for log capture.
+The chip has no identity, so nobody can find a wrong part: select an MCP45HV31
+with `variant hv31` and `init`, or in `BoardConfig.h`, before the first write.
 
-**Direct writes require no arming step.** For example, `mode` reads the
-terminal mode, while `mode bw` changes it. Wiper writes, `defaults`,
-`raw write` and terminal changes can leave the output changed.
-`selftest output` and `stress_mix` attempt to restore and verify the original
-registers. Check the restore result and measure the output externally.
+Every command that can change the output needs `confirm` at its end. The General
+Call needs it too, because other devices take it, and on affected silicon also a
+chip that it is not meant for (errata DS80000649B). `off` opens A, W and B, never
+asks and works in every state, also without a started driver. Measure the output:
+the console only sees registers.
 
-Both examples accept these `mode` presets and aliases.
+### Console commands
 
-| Preset | Aliases |
-|---|---|
-| `pot` | `potentiometer` |
-| `bw` | `b-w`, `rheostat-bw`, `rheostat_bw` |
-| `aw` | `a-w`, `rheostat-aw`, `rheostat_aw` |
-| `float` | `wiper-floating`, `floating` |
-| `shutdown` | None |
+<!-- commands -->
+```text
+[console]
+  help [group|command]             - [cached] List commands or explain one
+  version                          - [cached] Library, commit, framework, board
+  status                           - [cached] Last known state of driver and job
+  result                           - [cached] End of the last command that was not cached
+  cancel                           - [cached] Stop the running job
+  color <on|off>                   - [cached] Colour of the text for people
+[output]
+  read                             - [read] Wiper with position and nominal ohms, terminals
+  wiper                            - [read] Read the wiper
+  wiper <code:0..255> confirm      - [load] Move the wiper, 0 is at B. MCP45HV31: 0..127
+  wiper <zero|mid|max> confirm     - [load] Move the wiper to B, to the middle, to A
+  frac <0.0000..1.0000> confirm    - [load] Move the wiper, 0 is at B, 1 at A
+  inc <steps:1..255> confirm       - [load] Move the wiper towards A, it stops there
+  dec <steps:1..255> confirm       - [load] Move the wiper towards B, it stops there
+  tcon                             - [read] Read what connects the terminals
+  tcon <value:0..255> confirm      - [load] 8: no shutdown, 4: A, 2: W, 1: B
+  term <a|w|b> <on|off> confirm    - [load] Connect or open one terminal
+  mode <pot|bw|aw|float|shutdown> confirm - [load] All on, only B-W, only A-W, W open, shutdown
+  shutdown <on|off> confirm        - [load] On: A open and W at B, by TCON
+  defaults confirm                 - [load] Wiper to the middle, then all terminals on
+  set <wiper:0..255> <tcon:0..255> confirm - [load] Open all, move the wiper, then TCON
+  off                              - [setting] Open A, W and B, works in every state
+[chip]
+  init                             - [setting] Start the driver with addr, variant, rab. Only reads
+  config                           - [read] Read both registers
+  settings                         - [cached] What the driver remembers, the chip may differ
+  info                             - [cached] Places, resistance and limits of the part in use
+  variant                          - [cached] Selected part and the one in use
+  variant <hv31|hv51|7|8>          - [cached] Select the part for init
+  rab                              - [cached] Selected resistance and the one in use
+  rab <5k|10k|50k|100k>            - [cached] Select the resistance for init
+  recover                          - [read] Read both registers, the driver trusts them again
+  invalidate                       - [setting] Tell the driver that the chip may have restarted
+  health                           - [cached] Counters and last errors of the driver
+[registers]
+  reg <reg:0..4>                   - [read] 0: wiper, 4: TCON, no others
+  reg <reg:0..4> <count:1..32>     - [read] Many reads in one transfer
+  last                             - [read] Read the register that was used last
+  wreg <reg:0..4> <value:0..255> confirm - [load] Write one register
+  send <commands:hex 1..64> confirm - [load] Many commands in one transfer
+[bus]
+  scan                             - [read] Look for devices
+  probe                            - [read] Does the chip answer? It has no identity
+  probe <addr:0x08..0x77>          - [read] Does a device answer at this address?
+  addr                             - [cached] Selected address and the one in use
+  addr <addr:0x3C..0x3F>           - [cached] Select the address for init
+  gc wiper <code:0..255> confirm   - [bus] General call: move the wiper
+  gc tcon <value:0..255> confirm   - [bus] General call: write TCON
+  gc inc confirm                   - [bus] General call: one step towards A
+  gc dec confirm                   - [bus] General call: one step towards B
+  busrecover confirm               - [bus] Free a stuck bus
+[tests]
+  stress <count:1..100000>         - [read] Many reads, one row for 100
+  stress mix <count:1..100000> confirm - [load] Many writes of both registers, all terminals open
+  selftest                         - [read] All calls that read
+  selftest output confirm          - [load] All calls that write, then the old values
+```
 
-General Call is disabled by default in the library. Both examples enable
-the library feature and require `gc arm` before one broadcast command.
-Use an isolated bus for General Call tests. Follow the
-[hardware procedure](docs/MCP45HVX1_HARDWARE_VALIDATION.md) before
-running any output-changing test.
+`help <command>` shows class, arguments and an example of one command, without
+running it.
 
 ## Building and testing
 
@@ -226,21 +275,25 @@ doxygen Doxyfile
 ```
 
 The validator runs contract, version, artifact and parser checks, host
-compiles and CLI tests, native tests and both Arduino builds. Check its
+compiles, the tests of driver and console, and both Arduino builds. Check its
 output for skipped tools. For individual PlatformIO steps, use
-`pio test -e native`, `pio run -e esp32s3dev` or `pio run -e esp32s2dev`.
-On Windows use `.\scripts\pio.cmd` in place of `pio`.
+`pio test -e native -e native_console`, `pio run -e esp32s3dev` or
+`pio run -e esp32s2dev`. On Windows use `.\scripts\pio.cmd` in place of `pio`.
+
+`native_console` runs the shipped console with a model of the chip. It compares a
+stored session, the command list above and every command in the documents. After
+a wanted change `pio test -e native_console -a --write` writes session and list
+anew.
 
 The Arduino example uses pioarduino `55.03.311` (Arduino-ESP32 3.3.11).
-CI builds the [native ESP-IDF example](docs/IDF_PORT.md) separately with
-ESP-IDF 6.0.1 for ESP32-S2 and ESP32-S3.
+CI builds the [ESP-IDF example](docs/IDF_PORT.md) with ESP-IDF 5.5.5 and 6.1 for
+ESP32-S2 and ESP32-S3.
 
 ## Packaging and documentation
 
 The PlatformIO archive includes both examples, `scripts/generate_version.py`
 and its inputs, including `Doxyfile`. The ESP-IDF manifest excludes the
-Arduino example, shared Arduino helpers and scripts. Both exclude tests,
-tools and reference PDFs. Follow the [release checklist](docs/MCP45HVX1_RELEASE_CHECKLIST.md)
+Arduino example and scripts. Both exclude tests, tools and reference PDFs. Follow the [release checklist](docs/MCP45HVX1_RELEASE_CHECKLIST.md)
 to inspect actual archive contents.
 
 - <a href="docs/README.md">Documentation index</a>
