@@ -12,11 +12,14 @@
 
 namespace MCP45HVX1 {
 
-/// Driver state for health monitoring.
+/// Driver state for health monitoring. It is a label: no call is refused because
+/// of it, and the next good transfer sets READY. Only recover() and its job keep
+/// DEGRADED or OFFLINE until both registers are read.
 enum class DriverState : uint8_t {
   UNINIT,    ///< begin() not called or end() called
   READY,     ///< Operational, consecutiveFailures == 0
-  DEGRADED,  ///< 1 <= consecutiveFailures < offlineThreshold
+  DEGRADED,  ///< 1 <= consecutiveFailures < offlineThreshold, or zero after
+             ///< Wiper succeeds in an incomplete recovery from DEGRADED.
   OFFLINE    ///< consecutiveFailures >= offlineThreshold
 };
 
@@ -114,15 +117,15 @@ struct SettingsSnapshot {
   uint32_t lastOkMs = 0;         ///< Timestamp of the last tracked successful device transfer.
   uint32_t lastErrorMs = 0;      ///< Timestamp of the last counted failure.
   Status lastError = Status::Ok(); ///< Most recent counted failure, retained after success.
-  bool hardwareStateUncertain = false; ///< true when volatile hardware state needs readback
-  Status hardwareStateUncertainError = Status::Ok(); ///< Last ambiguous state-changing failure
+  bool hardwareStateUncertain = false; ///< true while a register is unproven
+  Status hardwareStateUncertainError = Status::Ok(); ///< Reason for it, OK when both are proven
   uint8_t consecutiveFailures = 0; ///< Saturating consecutive failure count.
   uint32_t totalFailures = 0;    ///< Saturating counted failures since begin()/end().
   uint32_t totalSuccess = 0;     ///< Saturating tracked device successes since begin()/end().
   bool cachedWiperKnown = false; ///< True when cachedWiper is valid.
-  uint8_t cachedWiper = 0;      ///< Most recently read, written, or predicted wiper code.
+  uint8_t cachedWiper = 0;      ///< Last read, written or predicted code. History, not a new reading.
   bool cachedTconKnown = false;  ///< True when cachedTcon is valid.
-  uint8_t cachedTcon = 0;       ///< Most recently read or written TCON value.
+  uint8_t cachedTcon = 0;       ///< Last read or written value. History, not a new reading.
   bool addressPointerKnown = false; ///< True when the last-address register is known.
   uint8_t addressPointer = cmd::REG_WIPER0; ///< Last-address register when known.
 };
@@ -136,6 +139,42 @@ struct SettingsSnapshot {
 /// The core does not own analog rails or hardware pins. SHDN is an external
 /// active-low pin and WLAT is an external wiper-latch pin unless an application
 /// adapter explicitly controls them.
+///
+/// Last known values. The cached values are history. If the chip alone
+/// restarts, its wiper is at half scale and TCON is FFh with all terminals
+/// connected, and no flag reports it. One read that differs from the last known
+/// value is taken as the sign: hardwareStateUncertain() is true until the other
+/// register is read or written too. A read that agrees proves only its own
+/// register. An application that learns of a restart in another way calls
+/// invalidateDeviceState().
+///
+/// Failed writes. A write that failed after it may have reached the chip has an
+/// unknown effect. The driver marks the register and never repeats the write.
+/// Wiper steps then return STATE_UNKNOWN, because their result depends on the
+/// old code. Reads, complete writes, General Call and recover()
+/// stay open.
+///
+/// Time. A direct call takes at most its number of transfers times
+/// Config::i2cTimeoutMs, plus the time by which the transport can pass its
+/// limit. That is one transfer, except: begin() four, recover(), readSnapshot(),
+/// setTerminalEnabled(), setSoftwareShutdown() and restorePowerOnDefaults() two,
+/// wiper steps one for every 64 steps.
+///
+/// Calls that write to the chip. Both registers are volatile: there is no wear,
+/// no write limit and no permanent function. Each write changes the analog output
+/// at once, if the WLAT and SHDN pins allow it, and can be undone by writing the
+/// old value. Every other public call writes nothing.
+///
+/// | Call | Writes | Undo |
+/// | --- | --- | --- |
+/// | begin() | Nothing by default, with writeInitialWiper or writeInitialTcon these values | Write the old values |
+/// | writeWiper(), writeWiperFraction(), startSetWiperJob() | Wiper | writeWiper() with the old code |
+/// | incrementWiper(), decrementWiper(), startIncrementWiperJob(), startDecrementWiperJob() | Wiper, up to 255 steps | writeWiper() with the old code, opposite steps are wrong after an end stop |
+/// | writeTcon(), setTerminalEnabled(), setSoftwareShutdown(), setTerminalMode(), startSetTerminalJob() | TCON | writeTcon() with the old value |
+/// | writeRegister() | The given register | The same call with the old value |
+/// | restorePowerOnDefaults(), resetToDefaults() | Wiper to half scale, then TCON FFh: all terminals connected | Write the old values |
+/// | pollJob() | The writes of the active job | See the start call |
+/// | generalCallWriteWiper(), generalCallWriteTcon(), generalCallIncrementWiper(), generalCallDecrementWiper() | The register of every device on the bus that takes the General Call | The driver of each device writes its old value |
 class MCP45HVX1 {
 public:
   MCP45HVX1() = default;
@@ -150,6 +189,8 @@ public:
 
   /// Initialize the driver with configuration.
   ///
+  /// The chip has no identity register. OK means that a device at this address
+  /// gave two answers in the format of this chip.
   /// The configuration is copied before the driver resets its state. Passing
   /// getConfig() from this instance reapplies the same startup policy.
   /// By default this only reads Wiper/TCON to verify presence and cache state.
@@ -176,7 +217,7 @@ public:
   [[deprecated("tick() is a no-op; use pollJob() for poll-chunked jobs")]]
   void tick(uint32_t nowMs);
 
-  /// Shutdown the driver object. Does not modify the analog terminal state.
+  /// Shutdown the driver object. Sends nothing, wiper and terminals stay as they are.
   void end();
 
   // =========================================================================
@@ -201,15 +242,16 @@ public:
 
   /// Start a chunked Wiper increment sequence.
   /// @param steps Number of increment commands to send; zero is a no-op.
-  /// @return Status::Ok() when the job is accepted or no-op zero steps are requested.
+  /// @return As incrementWiper(), or Status::Ok() when the job is accepted.
   Status startIncrementWiperJob(uint8_t steps = 1);
 
   /// Start a chunked Wiper decrement sequence.
   /// @param steps Number of decrement commands to send; zero is a no-op.
-  /// @return Status::Ok() when the job is accepted or no-op zero steps are requested.
+  /// @return As decrementWiper(), or Status::Ok() when the job is accepted.
   Status startDecrementWiperJob(uint8_t steps = 1);
 
-  /// Start a chunked recovery readback job. This is allowed while OFFLINE.
+  /// Start a chunked recovery readback job, see recover(). The starting state
+  /// holds between the two reads.
   /// @return Status::Ok() when the job is accepted.
   Status startRecoverJob();
 
@@ -218,6 +260,8 @@ public:
   /// A register read or a command write chunk is one instruction. Direct
   /// output-changing Wiper and Wiper step jobs execute at most one instruction
   /// per poll even when maxInstructions is larger.
+  /// Polling a finished job sets lastPollInstructions to zero without bus
+  /// traffic. The rest of the snapshot stays unchanged.
   /// @param nowMs Current monotonic time in milliseconds; reserved for caller scheduling.
   /// @param maxInstructions Maximum instructions to attempt in this poll.
   /// @return IN_PROGRESS while work remains, otherwise the final job status;
@@ -246,23 +290,35 @@ public:
   /// @return Status::Ok() on ACK/read success, otherwise transport or presence error.
   Status probe();
 
-  /// Attempt to recover from DEGRADED/OFFLINE or startup-write uncertainty by tracked register reads.
-  /// This does not run the bus-reset callback. It reads Wiper then TCON, refreshes
-  /// caches, clears hardware uncertainty only for verified readback, and returns
-  /// READY only after both reads succeed. If recovery starts OFFLINE and only
-  /// partially succeeds, the OFFLINE latch is restored.
-  /// @return Status::Ok() if Wiper/TCON were read and health returned online.
+  /// Read Wiper and then TCON, and so prove that the chip answers and what it holds.
+  /// Writes nothing: after a restart of the chip its wiper stays at half scale
+  /// and the terminals stay connected until the application writes them. Does
+  /// not run the bus-reset callback. Each good read proves its register. From
+  /// DEGRADED or OFFLINE the state changes to READY only after both reads. From
+  /// DEGRADED the Wiper read clears consecutiveFailures, and the state holds even
+  /// if the TCON callback rejects the request locally.
+  /// A restart between the two reads shows only at the next read.
+  /// @return Status::Ok() when both registers were read.
   Status recover();
 
+  /// Tell the driver that the chip may have restarted, for example after its
+  /// supply failed or after another driver sent a General Call. Sends nothing.
+  /// Wiper, TCON and the address pointer become unknown, see
+  /// hardwareStateUncertain(), until each register is read or written again.
+  /// @return Status::Ok(), or BUSY while a poll job is active.
+  Status invalidateDeviceState();
+
   /// Run the optional board-provided I2C bus/software-reset callback.
-  /// This resets only the I2C interface state, not Wiper/TCON registers.
+  /// This resets only the I2C interface state, not Wiper/TCON registers. A write
+  /// that was cut off before stays unproven.
   /// A successful callback does not prove device presence, update register cache,
   /// clear hardware uncertainty, or mark an OFFLINE/DEGRADED driver READY.
   /// @return Status::Ok() when the callback succeeds, or UNSUPPORTED if none was provided.
   Status resetI2cState();
 
-  /// Restore documented POR/BOR volatile register defaults for the configured resolution.
-  /// @return Status::Ok() after Wiper/TCON defaults are written and cached.
+  /// Write the documented POR/BOR values, Wiper first and then TCON FFh, which
+  /// connects all terminals. If the wiper write fails, TCON is not written.
+  /// @return Status::Ok() after both writes, else the error of the failed one.
   Status restorePowerOnDefaults();
 
   /// Backward-friendly alias for restorePowerOnDefaults().
@@ -321,11 +377,13 @@ public:
   /// @return Last tracked error status.
   Status lastError() const { return _lastError; }
 
-  /// @return true when Wiper/TCON hardware state may differ from verified readback state.
-  bool hardwareStateUncertain() const { return _hardwareStateUncertain; }
+  /// @return true while Wiper or TCON is unproven: a failed write, a read that
+  /// differed from the last known value, or invalidateDeviceState(). A good read
+  /// or a complete write proves its register again.
+  bool hardwareStateUncertain() const { return _trust.wiperUnproven || _trust.tconUnproven; }
 
-  /// @return Last ambiguous state-changing failure that made hardware state uncertain.
-  Status hardwareStateUncertainError() const { return _hardwareStateUncertainError; }
+  /// @return Reason for hardwareStateUncertain(), OK when both registers are proven.
+  Status hardwareStateUncertainError() const { return _trust.error; }
 
   /// @return Current consecutive tracked failure count.
   uint8_t consecutiveFailures() const { return _consecutiveFailures; }
@@ -352,18 +410,22 @@ public:
   Status writeWiper(uint8_t code);
 
   /// Increment volatile Wiper 0 by one or more steps.
+  /// After a failure none, some or all steps are done. They are never repeated.
   /// @param steps Number of increment commands to send; zero is a no-op.
-  /// @return Status::Ok() when all required step commands complete. Ambiguous transport failures
-  /// mark the Wiper cache unknown and set hardwareStateUncertain().
+  /// @return Status::Ok() when all steps were acknowledged, STATE_UNKNOWN without
+  /// traffic while the wiper is unproven.
   Status incrementWiper(uint8_t steps = 1);
 
   /// Decrement volatile Wiper 0 by one or more steps.
+  /// After a failure none, some or all steps are done. They are never repeated.
   /// @param steps Number of decrement commands to send; zero is a no-op.
-  /// @return Status::Ok() when all required step commands complete. Ambiguous transport failures
-  /// mark the Wiper cache unknown and set hardwareStateUncertain().
+  /// @return Status::Ok() when all steps were acknowledged, STATE_UNKNOWN without
+  /// traffic while the wiper is unproven.
   Status decrementWiper(uint8_t steps = 1);
 
   /// Convert a normalized 0.0-1.0 position to the nearest valid wiper code.
+  /// A value within float rounding of the middle between two codes can give
+  /// either of them.
   /// @param fraction Normalized target position; values outside range are clamped.
   /// @param resolution Device resolution variant.
   /// @return Nearest valid raw wiper code.
@@ -540,6 +602,7 @@ public:
   /// With a known selection, validate and verify that register. With an
   /// unknown selection, check only the frame and return its low byte without
   /// updating caches, identifying the register or clearing write uncertainty.
+  /// An answer that is not valid for the known selection ends this knowledge.
   /// @param value Receives the raw byte read using the last-address format.
   /// @return Status::Ok() on a valid readback.
   Status readLastAddress(uint8_t& value);
@@ -552,6 +615,7 @@ public:
   /// Requires Config::allowGeneralCall. General Call is unsafe on shared buses
   /// without isolated-bus evidence or documented risk acceptance.
   /// On ACK, the local Wiper cache is marked unknown because ACK is not device-specific.
+  /// Call invalidateDeviceState() on the drivers of the other devices.
   /// @param code Raw wiper code to broadcast.
   /// @return Status::Ok() if the broadcast write was ACKed by the bus.
   Status generalCallWriteWiper(uint8_t code);
@@ -560,6 +624,7 @@ public:
   /// Requires Config::allowGeneralCall. General Call is unsafe on shared buses
   /// without isolated-bus evidence or documented risk acceptance.
   /// On ACK, the local TCON cache is marked unknown because ACK is not device-specific.
+  /// Call invalidateDeviceState() on the drivers of the other devices.
   /// @param value Raw TCON0 value; reserved bits are sanitized before broadcast.
   /// @return Status::Ok() if the broadcast write was ACKed by the bus.
   Status generalCallWriteTcon(uint8_t value);
@@ -568,6 +633,7 @@ public:
   /// Requires Config::allowGeneralCall. General Call is unsafe on shared buses
   /// without isolated-bus evidence or documented risk acceptance.
   /// On ACK, the local Wiper cache is marked unknown because ACK is not device-specific.
+  /// Call invalidateDeviceState() on the drivers of the other devices.
   /// @return Status::Ok() if the broadcast command was ACKed by the bus.
   Status generalCallIncrementWiper();
 
@@ -575,6 +641,7 @@ public:
   /// Requires Config::allowGeneralCall. General Call is unsafe on shared buses
   /// without isolated-bus evidence or documented risk acceptance.
   /// On ACK, the local Wiper cache is marked unknown because ACK is not device-specific.
+  /// Call invalidateDeviceState() on the drivers of the other devices.
   /// @return Status::Ok() if the broadcast command was ACKed by the bus.
   Status generalCallDecrementWiper();
 
@@ -583,7 +650,8 @@ private:
   Status _i2cWriteReadRaw(uint8_t addr, const uint8_t* txBuf, size_t txLen,
                           uint8_t* rxBuf, size_t rxLen);
   Status _i2cWriteRaw(uint8_t addr, const uint8_t* buf, size_t len);
-  Status _i2cWriteTracked(uint8_t addr, const uint8_t* buf, size_t len);
+  Status _writeState(uint8_t addr, const uint8_t* buf, size_t len, bool wiperAffected,
+                     bool tconAffected);
 
   // Register helpers
   Status _readRegisterRaw(uint8_t reg, uint8_t& value);
@@ -591,7 +659,8 @@ private:
   Status _readLastAddressTracked(uint8_t& value);
   Status _writeRegisterTracked(uint8_t reg, uint8_t value);
   Status _sendWiperStepCommand(cmd::Command command, uint8_t steps);
-  Status _generalCallWrite(uint8_t commandByte, const uint8_t* data, size_t len);
+  Status _generalCallWrite(uint8_t commandByte, const uint8_t* data);
+  Status _checkFrame(const uint8_t* rx, uint8_t reg, bool regKnown) const;
 
   struct ActiveJob {
     JobSnapshot snapshot;
@@ -599,7 +668,17 @@ private:
     bool terminalEnabled = false;
     uint8_t target = 0;
     uint8_t remainingSteps = 0;
-    bool recoverStartedOffline = false;
+    DriverState recoverStart = DriverState::UNINIT;
+  };
+
+  /// What the driver knows about the registers of the chip.
+  struct RegisterTrust {
+    bool wiperKnown = false;
+    bool tconKnown = false;
+    bool pointerKnown = false;
+    bool wiperUnproven = false;  ///< Changed or lost in an unknown way, needs a read or a write.
+    bool tconUnproven = false;
+    Status error = Status::Ok(); ///< Why a register is unproven.
   };
 
   // Poll-job helpers
@@ -620,15 +699,14 @@ private:
   static uint8_t _applyTerminalBit(uint8_t tcon, uint8_t mask, bool enabled);
   static bool _tconForMode(TerminalMode mode, uint8_t& tcon);
   void _syncRegister(uint8_t reg, uint8_t value);
-  void _clearCachedRegisters();
+  void _acceptReadback(uint8_t reg, uint8_t value, const Status& st);
+  void _predictSteps(cmd::Command command, uint8_t steps);
+  Status _checkStepStart(uint8_t steps) const;
   static bool _isAmbiguousStateWriteFailure(const Status& st);
-  void _markHardwareStateUncertain(const Status& st, bool wiperAffected, bool tconAffected);
-  void _markRegisterReadbackVerified(uint8_t reg);
-  void _clearHardwareStateUncertainty();
+  void _markUnproven(const Status& reason, bool wiper, bool tcon);
 
   // Health management
-  Status _offlineStatus() const;
-  void _reassertOfflineLatch();
+  void _restoreRecoveryLatch(DriverState start);
   Status _updateHealth(const Status& st);
   Status _recordFailure(const Status& st);
   uint32_t _nowMs() const;
@@ -640,19 +718,13 @@ private:
   uint32_t _lastOkMs = 0;
   uint32_t _lastErrorMs = 0;
   Status _lastError = Status::Ok();
-  bool _hardwareStateUncertain = false;
-  Status _hardwareStateUncertainError = Status::Ok();
   uint8_t _consecutiveFailures = 0;
   uint32_t _totalFailures = 0;
   uint32_t _totalSuccess = 0;
 
-  bool _cachedWiperKnown = false;
+  RegisterTrust _trust;
   uint8_t _cachedWiper = 0;
-  bool _cachedTconKnown = false;
   uint8_t _cachedTcon = cmd::TCON_DEFAULT;
-  bool _wiperReadbackRequiredForUncertainty = false;
-  bool _tconReadbackRequiredForUncertainty = false;
-  bool _addressPointerKnown = false;
   uint8_t _addressPointer = cmd::REG_WIPER0;
 
   ActiveJob _job;

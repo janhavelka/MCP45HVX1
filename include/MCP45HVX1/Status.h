@@ -27,7 +27,8 @@ enum class Err : uint8_t {
   I2C_TIMEOUT,               ///< I2C transaction timeout
   I2C_BUS,                   ///< I2C bus error (arbitration lost, etc.)
 
-  OFFLINE                    ///< Failure threshold latched; explicit recovery is required
+  OFFLINE,                   ///< No call returns this any more, see DriverState::OFFLINE
+  STATE_UNKNOWN              ///< Wiper step refused: the wiper is unproven, read or write it first
 };
 
 /// Status structure returned by all fallible operations.

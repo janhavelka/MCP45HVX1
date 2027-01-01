@@ -154,9 +154,9 @@ void MCP45HVX1::end() {
   _consecutiveFailures = 0;
   _totalFailures = 0;
   _totalSuccess = 0;
-  _clearCachedRegisters();
-  _clearHardwareStateUncertainty();
-  _addressPointerKnown = false;
+  _trust = RegisterTrust{};
+  _cachedWiper = 0;
+  _cachedTcon = cmd::TCON_DEFAULT;
   _addressPointer = cmd::REG_WIPER0;
   _job = ActiveJob{};
 }
@@ -227,11 +227,10 @@ Status MCP45HVX1::pollJob(uint32_t nowMs, uint8_t maxInstructions) {
   if (_job.snapshot.type == JobType::None) {
     return Status::Error(Err::INVALID_PARAM, "No active job");
   }
+  _job.snapshot.lastPollInstructions = 0;
   if (!_job.snapshot.active) {
     return _job.snapshot.status;
   }
-
-  _job.snapshot.lastPollInstructions = 0;
   if (maxInstructions == 0) {
     _job.snapshot.status = Status::InProgress("Job in progress");
     return _job.snapshot.status;
@@ -274,16 +273,16 @@ Status MCP45HVX1::getSettings(SettingsSnapshot& out) const {
   out.lastOkMs = _lastOkMs;
   out.lastErrorMs = _lastErrorMs;
   out.lastError = _lastError;
-  out.hardwareStateUncertain = _hardwareStateUncertain;
-  out.hardwareStateUncertainError = _hardwareStateUncertainError;
+  out.hardwareStateUncertain = hardwareStateUncertain();
+  out.hardwareStateUncertainError = _trust.error;
   out.consecutiveFailures = _consecutiveFailures;
   out.totalFailures = _totalFailures;
   out.totalSuccess = _totalSuccess;
-  out.cachedWiperKnown = _cachedWiperKnown;
+  out.cachedWiperKnown = _trust.wiperKnown;
   out.cachedWiper = _cachedWiper;
-  out.cachedTconKnown = _cachedTconKnown;
+  out.cachedTconKnown = _trust.tconKnown;
   out.cachedTcon = _cachedTcon;
-  out.addressPointerKnown = _addressPointerKnown;
+  out.addressPointerKnown = _trust.pointerKnown;
   out.addressPointer = _addressPointer;
   return Status::Ok();
 }
@@ -329,16 +328,34 @@ Status MCP45HVX1::recover() {
     return _jobBusyStatus();
   }
 
-  const bool startedOffline = _driverState == DriverState::OFFLINE;
-  uint8_t value = 0;
-  Status st = _readRegisterTracked(cmd::REG_WIPER0, value);
-  if (st.ok()) {
-    st = _readRegisterTracked(cmd::REG_TCON0, value);
+  const DriverState start = _driverState;
+  RegisterSnapshot registers;
+  Status st = _readRegisterTracked(cmd::REG_WIPER0, registers.wiper);
+  if (!st.ok()) {
+    return st;
   }
-  if (!st.ok() && startedOffline) {
-    _reassertOfflineLatch();
+  _restoreRecoveryLatch(start);
+  st = _readRegisterTracked(cmd::REG_TCON0, registers.tcon);
+  if (st.ok()) {
+    _syncRegister(cmd::REG_WIPER0, registers.wiper);  // Read in this call, so still proven.
+  } else if (start == DriverState::OFFLINE) {
+    // Preserve the synchronous OFFLINE streak after a counted TCON failure.
+    _consecutiveFailures = _config.offlineThreshold;
   }
   return st;
+}
+
+Status MCP45HVX1::invalidateDeviceState() {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+  }
+  if (_job.snapshot.active) {
+    return _jobBusyStatus();
+  }
+  _markUnproven(Status::Error(Err::STATE_UNKNOWN, "Device state invalidated by the application"),
+                true, true);
+  _trust.pointerKnown = false;
+  return Status::Ok();
 }
 
 Status MCP45HVX1::resetI2cState() {
@@ -354,7 +371,7 @@ Status MCP45HVX1::resetI2cState() {
 
   // The device address pointer is unknown once the bus sequence starts, whether
   // or not the callback reports success.
-  _addressPointerKnown = false;
+  _trust.pointerKnown = false;
   _addressPointer = cmd::REG_WIPER0;
   const Status st = _config.busReset(_config.controlUser);
   return st.ok() ? st : _updateHealth(st);
@@ -591,6 +608,7 @@ Status MCP45HVX1::readSnapshot(RegisterSnapshot& snapshot) {
   if (!st.ok()) {
     return st;
   }
+  _syncRegister(cmd::REG_WIPER0, next.wiper);  // Read in this call, so still proven.
   snapshot = next;
   return Status::Ok();
 }
@@ -609,10 +627,6 @@ Status MCP45HVX1::readRegister(uint8_t reg, uint8_t& value) {
   if (!_isValidRegister(reg)) {
     return Status::Error(Err::INVALID_PARAM, "Register address is reserved");
   }
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
-
   return _readRegisterTracked(reg, value);
 }
 
@@ -629,10 +643,6 @@ Status MCP45HVX1::writeRegister(uint8_t reg, uint8_t value) {
   if (reg == cmd::REG_WIPER0 && !_isValidWiperCode(value, _config.resolution)) {
     return Status::Error(Err::INVALID_PARAM, "Wiper code exceeds configured resolution", value);
   }
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
-
   return _writeRegisterTracked(reg, value);
 }
 
@@ -642,9 +652,6 @@ Status MCP45HVX1::readLastAddress(uint8_t& value) {
   }
   if (_job.snapshot.active) {
     return _jobBusyStatus();
-  }
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
   }
   return _readLastAddressTracked(value);
 }
@@ -664,13 +671,7 @@ Status MCP45HVX1::generalCallWriteWiper(uint8_t code) {
     return Status::Error(Err::INVALID_PARAM, "Wiper code exceeds configured resolution", code);
   }
 
-  Status st = _generalCallWrite(cmd::GC_WRITE_WIPER0, &code, 1);
-  if (st.ok()) {
-    _cachedWiperKnown = false;
-  } else if (_isAmbiguousStateWriteFailure(st)) {
-    _markHardwareStateUncertain(st, true, false);
-  }
-  return st;
+  return _generalCallWrite(cmd::GC_WRITE_WIPER0, &code);
 }
 
 Status MCP45HVX1::generalCallWriteTcon(uint8_t value) {
@@ -682,13 +683,7 @@ Status MCP45HVX1::generalCallWriteTcon(uint8_t value) {
   }
 
   const uint8_t sanitized = sanitizeTcon(value);
-  Status st = _generalCallWrite(cmd::GC_WRITE_TCON0, &sanitized, 1);
-  if (st.ok()) {
-    _cachedTconKnown = false;
-  } else if (_isAmbiguousStateWriteFailure(st)) {
-    _markHardwareStateUncertain(st, false, true);
-  }
-  return st;
+  return _generalCallWrite(cmd::GC_WRITE_TCON0, &sanitized);
 }
 
 Status MCP45HVX1::generalCallIncrementWiper() {
@@ -699,13 +694,7 @@ Status MCP45HVX1::generalCallIncrementWiper() {
     return _jobBusyStatus();
   }
 
-  Status st = _generalCallWrite(cmd::GC_INCREMENT_WIPER0, nullptr, 0);
-  if (st.ok()) {
-    _cachedWiperKnown = false;
-  } else if (_isAmbiguousStateWriteFailure(st)) {
-    _markHardwareStateUncertain(st, true, false);
-  }
-  return st;
+  return _generalCallWrite(cmd::GC_INCREMENT_WIPER0, nullptr);
 }
 
 Status MCP45HVX1::generalCallDecrementWiper() {
@@ -716,13 +705,7 @@ Status MCP45HVX1::generalCallDecrementWiper() {
     return _jobBusyStatus();
   }
 
-  Status st = _generalCallWrite(cmd::GC_DECREMENT_WIPER0, nullptr, 0);
-  if (st.ok()) {
-    _cachedWiperKnown = false;
-  } else if (_isAmbiguousStateWriteFailure(st)) {
-    _markHardwareStateUncertain(st, true, false);
-  }
-  return st;
+  return _generalCallWrite(cmd::GC_DECREMENT_WIPER0, nullptr);
 }
 
 // ===========================================================================
@@ -736,12 +719,8 @@ Status MCP45HVX1::_startJob(JobType type, bool outputChanging, uint8_t instructi
   if (_job.snapshot.active) {
     return _jobBusyStatus();
   }
-  if (type != JobType::Recover && _driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
-
   _job = ActiveJob{};
-  _job.recoverStartedOffline = _driverState == DriverState::OFFLINE;
+  _job.recoverStart = _driverState;
   _job.snapshot.type = type;
   _job.snapshot.active = true;
   _job.snapshot.outputChanging = outputChanging;
@@ -751,6 +730,12 @@ Status MCP45HVX1::_startJob(JobType type, bool outputChanging, uint8_t instructi
 }
 
 Status MCP45HVX1::_startStepJob(JobType type, uint8_t steps) {
+  if (_initialized && !_job.snapshot.active) {
+    const Status start = _checkStepStart(steps);
+    if (!start.ok()) {
+      return start;
+    }
+  }
   const uint8_t planned =
       static_cast<uint8_t>((steps + cmd::MAX_COMMAND_CHUNK - 1U) / cmd::MAX_COMMAND_CHUNK);
   Status st = _startJob(type, true, planned);
@@ -825,28 +810,19 @@ Status MCP45HVX1::_pollJobOneInstruction() {
     case JobType::ReadSnapshot:
     case JobType::Recover: {
       if (_job.snapshot.instructionsCompleted == 0) {
-        uint8_t wiper = 0;
-        Status st = _readRegisterTracked(cmd::REG_WIPER0, wiper);
-        // An offline driver needs both reads before it can return to READY.
-        if (_job.recoverStartedOffline) {
-          _reassertOfflineLatch();
-        }
-        if (!st.ok()) {
-          return st;
-        }
-        _job.snapshot.registers.wiper = wiper;
-        return Status::Ok();
-      }
-
-      uint8_t tcon = 0;
-      Status st = _readRegisterTracked(cmd::REG_TCON0, tcon);
-      if (!st.ok()) {
-        if (_job.recoverStartedOffline) {
-          _reassertOfflineLatch();
+        const Status st =
+            _readRegisterTracked(cmd::REG_WIPER0, _job.snapshot.registers.wiper);
+        if (st.ok() && _job.snapshot.type == JobType::Recover) {
+          _restoreRecoveryLatch(_job.recoverStart);
         }
         return st;
       }
-      _job.snapshot.registers.tcon = tcon;
+
+      const Status st = _readRegisterTracked(cmd::REG_TCON0, _job.snapshot.registers.tcon);
+      if (!st.ok()) {
+        return st;
+      }
+      _syncRegister(cmd::REG_WIPER0, _job.snapshot.registers.wiper);  // Read by this job.
       _job.snapshot.registersValid = true;
       _completeJob(Status::Ok());
       return Status::Ok();
@@ -899,8 +875,21 @@ Status MCP45HVX1::_i2cWriteRaw(uint8_t addr, const uint8_t* buf, size_t len) {
   return _config.i2cWrite(addr, buf, len, _config.i2cTimeoutMs, _config.i2cUser);
 }
 
-Status MCP45HVX1::_i2cWriteTracked(uint8_t addr, const uint8_t* buf, size_t len) {
-  return _updateHealth(_i2cWriteRaw(addr, buf, len));
+Status MCP45HVX1::_writeState(uint8_t addr, const uint8_t* buf, size_t len,
+                              bool wiperAffected, bool tconAffected) {
+  // Marked before the write goes out: whatever ends this call, the registers
+  // count as unproven until the transport has reported the result.
+  const RegisterTrust before = _trust;
+  _markUnproven(Status::Error(Err::STATE_UNKNOWN, "Write without a result"),
+                wiperAffected, tconAffected);
+  _trust.pointerKnown = false;
+  const Status st = _i2cWriteRaw(addr, buf, len);
+  if (st.ok() || !_isAmbiguousStateWriteFailure(st)) {
+    _trust = before;
+  } else {
+    _trust.error = st;
+  }
+  return st;
 }
 
 // ===========================================================================
@@ -918,76 +907,69 @@ Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
   if (!st.ok()) {
     // A combined transfer can fail after the device accepted the command.
     if (!isLocalRejection(st.code)) {
-      _addressPointerKnown = false;
+      _trust.pointerKnown = false;
     }
     return st;
   }
 
   // A malformed frame can preserve a known selection only for the same register.
   if (_addressPointer != reg) {
-    _addressPointerKnown = false;
+    _trust.pointerKnown = false;
   }
-  if (_config.requireReadMsbZero && rx[cmd::READ_MSB_INDEX] != 0x00) {
-    return Status::Error(Err::REGISTER_MISMATCH, "Read MSB byte is not zero",
-                         rx[cmd::READ_MSB_INDEX]);
-  }
-  const uint8_t readback = rx[cmd::READ_LSB_INDEX];
-  st = validateRegisterReadback(reg, readback, _config.resolution);
+  st = _checkFrame(rx, reg, true);
   if (!st.ok()) {
     return st;
   }
-  value = readback;
-  _addressPointerKnown = true;
+  value = rx[cmd::READ_LSB_INDEX];
+  _trust.pointerKnown = true;
   _addressPointer = reg;
   return Status::Ok();
 }
 
 Status MCP45HVX1::_readRegisterTracked(uint8_t reg, uint8_t& value) {
   const Status st = _updateHealth(_readRegisterRaw(reg, value));
-  if (st.ok()) {
-    _syncRegister(reg, value);
-    _markRegisterReadbackVerified(reg);
-  }
+  _acceptReadback(reg, value, st);
   return st;
 }
 
 Status MCP45HVX1::_readLastAddressTracked(uint8_t& value) {
   uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
   Status st = _i2cWriteReadRaw(_config.i2cAddress, nullptr, 0, rx, sizeof(rx));
-  if (!st.ok()) {
-    return _updateHealth(st);
-  }
-  if (_config.requireReadMsbZero && rx[cmd::READ_MSB_INDEX] != 0x00) {
-    return _recordFailure(Status::Error(Err::REGISTER_MISMATCH, "Read MSB byte is not zero",
-                                        rx[cmd::READ_MSB_INDEX]));
-  }
-  const uint8_t readback = rx[cmd::READ_LSB_INDEX];
-  if (_addressPointerKnown) {
-    st = validateRegisterReadback(_addressPointer, readback, _config.resolution);
-    if (!st.ok()) {
-      return _recordFailure(st);
-    }
+  const bool selected = _trust.pointerKnown;
+  if (st.ok()) {
+    st = _checkFrame(rx, _addressPointer, selected);
   }
   _updateHealth(st);
-  value = readback;
-  if (_addressPointerKnown) {
-    _syncRegister(_addressPointer, value);
-    _markRegisterReadbackVerified(_addressPointer);
+  if (selected) {
+    _acceptReadback(_addressPointer, rx[cmd::READ_LSB_INDEX], st);
+    if (st.code == Err::REGISTER_MISMATCH) {
+      _trust.pointerKnown = false;  // A restart of the chip selects the wiper.
+    }
   }
-  return Status::Ok();
+  if (st.ok()) {
+    value = rx[cmd::READ_LSB_INDEX];
+  }
+  return st;
+}
+
+Status MCP45HVX1::_checkFrame(const uint8_t* rx, uint8_t reg, bool regKnown) const {
+  if (_config.requireReadMsbZero && rx[cmd::READ_MSB_INDEX] != 0x00) {
+    return Status::Error(Err::REGISTER_MISMATCH, "Read MSB byte is not zero",
+                         rx[cmd::READ_MSB_INDEX]);
+  }
+  return regKnown ? validateRegisterReadback(reg, rx[cmd::READ_LSB_INDEX], _config.resolution)
+                  : Status::Ok();
 }
 
 Status MCP45HVX1::_writeRegisterTracked(uint8_t reg, uint8_t value) {
   const uint8_t sanitized = (reg == cmd::REG_TCON0) ? sanitizeTcon(value) : value;
   const uint8_t payload[2] = {cmd::makeCommand(reg, cmd::Command::WriteData), sanitized};
-  const Status st = _i2cWriteTracked(_config.i2cAddress, payload, sizeof(payload));
+  const Status st = _updateHealth(_writeState(_config.i2cAddress, payload, sizeof(payload),
+                                              reg == cmd::REG_WIPER0, reg == cmd::REG_TCON0));
   if (!st.ok()) {
-    if (_isAmbiguousStateWriteFailure(st)) {
-      _markHardwareStateUncertain(st, reg == cmd::REG_WIPER0, reg == cmd::REG_TCON0);
-    }
     return st;
   }
-  _addressPointerKnown = true;
+  _trust.pointerKnown = true;
   _addressPointer = reg;
   _syncRegister(reg, sanitized);
   return Status::Ok();
@@ -1000,8 +982,9 @@ Status MCP45HVX1::_sendWiperStepCommand(cmd::Command command, uint8_t steps) {
   if (command != cmd::Command::Increment && command != cmd::Command::Decrement) {
     return Status::Error(Err::INVALID_PARAM, "Invalid wiper step command");
   }
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
+  Status st = _checkStepStart(steps);
+  if (!st.ok()) {
+    return st;
   }
   uint8_t remaining = steps;
   while (remaining > 0) {
@@ -1012,22 +995,13 @@ Status MCP45HVX1::_sendWiperStepCommand(cmd::Command command, uint8_t steps) {
     const uint8_t commandByte = cmd::makeCommand(cmd::REG_WIPER0, command);
     std::memset(payload, commandByte, chunk);
 
-    Status st = _i2cWriteTracked(_config.i2cAddress, payload, chunk);
+    st = _updateHealth(_writeState(_config.i2cAddress, payload, chunk, true, false));
     if (!st.ok()) {
-      if (_isAmbiguousStateWriteFailure(st)) {
-        _markHardwareStateUncertain(st, true, false);
-      }
       return st;
     }
 
-    if (_cachedWiperKnown) {
-      if (command == cmd::Command::Increment) {
-        _cachedWiper = boundedAdd(_cachedWiper, chunk, maxWiperCode(_config.resolution));
-      } else {
-        _cachedWiper = boundedSub(_cachedWiper, chunk);
-      }
-    }
-    _addressPointerKnown = true;
+    _predictSteps(command, chunk);
+    _trust.pointerKnown = true;
     _addressPointer = cmd::REG_WIPER0;
     remaining = static_cast<uint8_t>(remaining - chunk);
   }
@@ -1035,33 +1009,22 @@ Status MCP45HVX1::_sendWiperStepCommand(cmd::Command command, uint8_t steps) {
   return Status::Ok();
 }
 
-Status MCP45HVX1::_generalCallWrite(uint8_t commandByte, const uint8_t* data, size_t len) {
-  if (len > 0 && data == nullptr) {
-    return Status::Error(Err::INVALID_PARAM, "Invalid General Call payload");
-  }
-  if (len > 1) {
-    return Status::Error(Err::INVALID_PARAM, "General Call payload too long");
-  }
-  // The configuration gate is checked before the OFFLINE gate: a disabled
-  // General Call stays disabled after recover(), so reporting OFFLINE would
-  // suggest a retry that can never succeed.
+Status MCP45HVX1::_generalCallWrite(uint8_t commandByte, const uint8_t* data) {
   if (!_config.allowGeneralCall) {
     return Status::Error(Err::UNSUPPORTED,
                          "General Call disabled by Config::allowGeneralCall");
   }
-  if (_driverState == DriverState::OFFLINE) {
-    return _offlineStatus();
-  }
 
-  uint8_t payload[2] = {commandByte, 0};
-  if (len == 1) {
-    payload[1] = data[0];
-  }
-  Status st = _i2cWriteRaw(cmd::GENERAL_CALL_ADDRESS, payload, len + 1);
+  const bool tcon = commandByte == cmd::GC_WRITE_TCON0;
+  const uint8_t payload[2] = {commandByte, data == nullptr ? uint8_t{0} : *data};
+  const Status st = _writeState(cmd::GENERAL_CALL_ADDRESS, payload, data == nullptr ? 1 : 2,
+                                !tcon, tcon);
   if (!st.ok()) {
     return _updateHealth(st);
   }
-  _addressPointerKnown = false;
+  // Another device can have given the acknowledge.
+  (tcon ? _trust.tconKnown : _trust.wiperKnown) = false;
+  _trust.pointerKnown = false;
   _addressPointer = cmd::REG_WIPER0;
   return st;
 }
@@ -1170,18 +1133,51 @@ TerminalStatus MCP45HVX1::decodeTcon(uint8_t value) {
 void MCP45HVX1::_syncRegister(uint8_t reg, uint8_t value) {
   if (reg == cmd::REG_WIPER0) {
     _cachedWiper = value;
-    _cachedWiperKnown = true;
-  } else if (reg == cmd::REG_TCON0) {
+    _trust.wiperKnown = true;
+    _trust.wiperUnproven = false;
+  } else {
     _cachedTcon = value;
-    _cachedTconKnown = true;
+    _trust.tconKnown = true;
+    _trust.tconUnproven = false;
+  }
+  if (!hardwareStateUncertain()) {
+    _trust.error = Status::Ok();
   }
 }
 
-void MCP45HVX1::_clearCachedRegisters() {
-  _cachedWiperKnown = false;
-  _cachedWiper = 0;
-  _cachedTconKnown = false;
-  _cachedTcon = cmd::TCON_DEFAULT;
+// The one place that compares the chip with the last known values. The chip has
+// no identity and no restart flag: a difference is the only sign that it may
+// have restarted, and a restart changes the other register too.
+void MCP45HVX1::_acceptReadback(uint8_t reg, uint8_t value, const Status& st) {
+  if (st.code == Err::REGISTER_MISMATCH) {
+    _markUnproven(st, true, true);
+  }
+  if (!st.ok()) {
+    return;
+  }
+  const bool isWiper = reg == cmd::REG_WIPER0;
+  const bool differs = isWiper ? _trust.wiperKnown && value != _cachedWiper
+                               : _trust.tconKnown && value != _cachedTcon;
+  _syncRegister(reg, value);
+  // A register that is unproven already keeps its first reason.
+  if (differs && !hardwareStateUncertain()) {
+    _markUnproven(Status::Error(Err::REGISTER_MISMATCH,
+                                "Register is not at its last known value", value),
+                  !isWiper, isWiper);
+  }
+}
+
+void MCP45HVX1::_predictSteps(cmd::Command command, uint8_t steps) {
+  _cachedWiper = command == cmd::Command::Increment
+                     ? boundedAdd(_cachedWiper, steps, maxWiperCode(_config.resolution))
+                     : boundedSub(_cachedWiper, steps);
+}
+
+Status MCP45HVX1::_checkStepStart(uint8_t steps) const {
+  if (steps > 0 && _trust.wiperUnproven) {
+    return Status::Error(Err::STATE_UNKNOWN, "Wiper is unproven; read or write it first");
+  }
+  return Status::Ok();
 }
 
 bool MCP45HVX1::_isAmbiguousStateWriteFailure(const Status& st) {
@@ -1205,56 +1201,27 @@ bool MCP45HVX1::_isAmbiguousStateWriteFailure(const Status& st) {
   }
 }
 
-void MCP45HVX1::_markHardwareStateUncertain(const Status& st,
-                                            bool wiperAffected,
-                                            bool tconAffected) {
-  if (wiperAffected) {
-    _cachedWiperKnown = false;
-    _wiperReadbackRequiredForUncertainty = true;
+void MCP45HVX1::_markUnproven(const Status& reason, bool wiper, bool tcon) {
+  if (wiper) {
+    _trust.wiperKnown = false;
+    _trust.wiperUnproven = true;
   }
-  if (tconAffected) {
-    _cachedTconKnown = false;
-    _tconReadbackRequiredForUncertainty = true;
+  if (tcon) {
+    _trust.tconKnown = false;
+    _trust.tconUnproven = true;
   }
-  if (wiperAffected || tconAffected) {
-    _hardwareStateUncertain = true;
-    _hardwareStateUncertainError = st;
-    _addressPointerKnown = false;
-  }
-}
-
-void MCP45HVX1::_markRegisterReadbackVerified(uint8_t reg) {
-  if (reg == cmd::REG_WIPER0) {
-    _wiperReadbackRequiredForUncertainty = false;
-  } else if (reg == cmd::REG_TCON0) {
-    _tconReadbackRequiredForUncertainty = false;
-  }
-
-  if (_hardwareStateUncertain &&
-      !_wiperReadbackRequiredForUncertainty &&
-      !_tconReadbackRequiredForUncertainty) {
-    _clearHardwareStateUncertainty();
-  }
-}
-
-void MCP45HVX1::_clearHardwareStateUncertainty() {
-  _hardwareStateUncertain = false;
-  _hardwareStateUncertainError = Status::Ok();
-  _wiperReadbackRequiredForUncertainty = false;
-  _tconReadbackRequiredForUncertainty = false;
+  _trust.error = reason;
 }
 
 // ===========================================================================
 // Health Management
 // ===========================================================================
 
-Status MCP45HVX1::_offlineStatus() const {
-  return Status::Error(Err::OFFLINE, "Driver is offline; call recover()");
-}
-
-void MCP45HVX1::_reassertOfflineLatch() {
-  _driverState = DriverState::OFFLINE;
-  if (_consecutiveFailures < _config.offlineThreshold) {
+// One good read does not finish a recovery. The state before it stays until the
+// second register is read too.
+void MCP45HVX1::_restoreRecoveryLatch(DriverState start) {
+  _driverState = start;
+  if (start == DriverState::OFFLINE) {
     _consecutiveFailures = _config.offlineThreshold;
   }
 }

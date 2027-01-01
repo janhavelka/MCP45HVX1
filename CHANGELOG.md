@@ -15,8 +15,12 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 
 - Rebuild dependent firmware after removing the obsolete address fields
   listed below. Use the 7-bit address `0x3C..0x3F` selected by A1/A0.
-- Handle `Err::OFFLINE` by calling `recover()` or completing a recovery job.
-  `Err::BUSY` means another poll job is active.
+- `OFFLINE` is a label now and refuses no call. Code that waited for an error
+  before it called `recover()` must look at `state()`. `Err::BUSY` only means
+  that a poll job is active.
+- Handle `Err::STATE_UNKNOWN` of wiper steps: read or write the wiper, then
+  step again. It comes after a failed wiper write, a failed step, a read that
+  shows a restart of the chip, or `invalidateDeviceState()`.
 - Update Arduino CLI scripts that use `mid`. Both examples now select the
   power-on Wiper code, `0x3F` for MCP45HV31 or `0x7F` for MCP45HV51.
   Use `frac 0.5` for the rounded half-scale codes `0x40` and `0x80`.
@@ -26,7 +30,11 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 
 ### Added
 
-- `Err::OFFLINE` as value 15, preserving all prior error numbers.
+- `invalidateDeviceState()`: tells the driver that the chip may have restarted.
+  It sends nothing and makes Wiper, TCON and the address pointer unknown.
+- `Err::STATE_UNKNOWN` as value 16. `Err::OFFLINE` keeps value 15, but no call
+  returns it.
+- A table of all calls that write in the class documentation.
 - Native regressions for register selection, pending write verification,
   configuration reuse, recovery, command framing and both resolutions.
 - Host-side CLI and tooling tests, a strict Doxygen public API check and
@@ -34,6 +42,12 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 
 ### Changed
 
+- One read that differs from the last known value, or an answer that is not
+  valid for its register, ends the trust in both registers. Before, the other
+  cached value stayed valid after a restart of the chip.
+- A complete write to an unproven register proves it. Before, only a read did.
+- `hardwareStateUncertainError()` can also say that a read differed or that the
+  application invalidated the state.
 - Documented register and current-limit assumptions, including the
   DS80000649B Issue 1 shared-bus hazard, in the
   [device reference](docs/DEVICE_REFERENCE.md).
@@ -56,6 +70,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 
 ### Fixed
 
+- Recovery from DEGRADED now waits for both reads before reporting READY.
+  A local TCON rejection leaves the driver DEGRADED with zero consecutive failures.
+- Polling a completed job now reports zero attempted instructions. The final
+  status and saved result stay available.
 - A failed or malformed addressed read can no longer make `readLastAddress()`
   update the wrong cache or falsely verify a pending write. An unknown
   selection stays unknown across receive-only reads.
@@ -64,8 +82,7 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - Optional startup writes account for terminal reconnections and software
   shutdown. `restorePowerOnDefaults()` writes Wiper before reconnecting
   terminals through TCON.
-- Local callback rejections leave health counters unchanged. Disabled
-  General Call helpers return `UNSUPPORTED` even when offline.
+- Local callback rejections leave health counters unchanged.
 - Polling without a job returns `INVALID_PARAM`. Zero-step jobs publish their
   own completed result, and subsequent polls retain the final status.
 - The example transports preserve ambiguous NACKs and short reads as

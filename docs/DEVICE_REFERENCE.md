@@ -299,9 +299,17 @@ only:
 
 This resets the I2C state machine and leaves Wiper/TCON untouched. The core
 cannot generate that waveform because it does not own the bus; supply it
-through `Config::busReset`. `resetI2cState()` running that callback
+through `Config::busReset`. The first Start must come before the clocks:
+clocks with SDA high complete a cut-off write with ones, and the chip stores a
+byte at its acknowledge. `resetI2cState()` running that callback
 successfully does not prove device presence, refresh the cache, clear
 uncertainty, or bring an OFFLINE driver back to READY.
+
+After a POR or BOR of the chip alone the host keeps its old cache. No register
+or flag reports the event. The driver notices it only when a read differs from
+the last known value, see the [API contract](MCP45HVX1_API_CONTRACT.md#uncertainty-model).
+A missing `V+` is not visible on the bus at all: the registers can be written
+and read back while the terminals are not driven.
 
 ## General Call
 
@@ -325,8 +333,7 @@ reset value, or access type for it is identifiable in the datasheet. The driver
 does not expose it.
 
 General Call helpers require `Config::allowGeneralCall = true`. When disabled
-they return `UNSUPPORTED` without bus traffic or cache changes, and that
-configuration gate is checked before the OFFLINE latch. A successful broadcast
+they return `UNSUPPORTED` without bus traffic or cache changes. A successful broadcast
 marks the affected cache unknown, because a General Call ACK is not
 device-specific.
 

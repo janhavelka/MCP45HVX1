@@ -47,8 +47,9 @@ using I2cWriteReadFn = Status (*)(uint8_t addr, const uint8_t* txData, size_t tx
 /// Optional bus reset callback.
 ///
 /// Use this for the datasheet software reset sequence (Start, nine '1' bits,
-/// Start, Stop) or an equivalent bus-release implementation. The core driver
-/// cannot bit-bang SCL/SDA because it is intentionally board-agnostic.
+/// Start, Stop). The first Start must come before the clocks: clocks with SDA
+/// high complete a cut-off write with ones and can move the wiper. The core
+/// driver cannot drive SCL/SDA because it is intentionally board-agnostic.
 ///
 /// @param user User context from Config::controlUser.
 /// @return Status::Ok() when the bus-reset sequence completes.
@@ -113,7 +114,7 @@ struct Config {
   bool requireReadMsbZero = true;        ///< Require readback MSB byte to be 0x00
 
   // === Health Tracking ===
-  uint8_t offlineThreshold = 5;          ///< Consecutive failures before OFFLINE state
+  uint8_t offlineThreshold = 5;          ///< Failures in a row before the OFFLINE label, 0 counts as 1
 };
 
 }  // namespace MCP45HVX1

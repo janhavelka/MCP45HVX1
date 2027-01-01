@@ -3,10 +3,12 @@
 
 #include <unity.h>
 
+#include <initializer_list>
 #include <limits>
 #include <type_traits>
 
 #include "MCP45HVX1/MCP45HVX1.h"
+#include "FakeMcp45hvx1.h"
 
 #include "Arduino.h"
 #include "Wire.h"
@@ -586,8 +588,9 @@ void test_read_snapshot_does_not_partially_overwrite_output_on_failure() {
   SettingsSnapshot settings = dev.getSettings();
   TEST_ASSERT_TRUE(settings.cachedWiperKnown);
   TEST_ASSERT_EQUAL_HEX8(0x11, settings.cachedWiper);
-  TEST_ASSERT_TRUE(settings.cachedTconKnown);
-  TEST_ASSERT_EQUAL_HEX8(0xFB, settings.cachedTcon);
+  // The wiper changed without a write, so TCON may have changed too.
+  TEST_ASSERT_FALSE(settings.cachedTconKnown);
+  TEST_ASSERT_TRUE(settings.hardwareStateUncertain);
 }
 
 void test_begin_preserves_transport_status_except_address_nack() {
@@ -1543,9 +1546,7 @@ void test_rejected_addressed_frames_require_valid_reselection() {
     TEST_ASSERT_EQUAL_HEX8(target, bus.lastReg);
     const SettingsSnapshot failed = dev.getSettings();
     TEST_ASSERT_FALSE(failed.addressPointerKnown);
-    TEST_ASSERT_TRUE(failed.cachedWiperKnown && failed.cachedTconKnown);
-    TEST_ASSERT_EQUAL_HEX8(0x42, failed.cachedWiper);
-    TEST_ASSERT_EQUAL_HEX8(0xFF, failed.cachedTcon);
+    TEST_ASSERT_FALSE(failed.cachedWiperKnown || failed.cachedTconKnown);
 
     bus.wiper = 0x43;
     bus.tcon = 0xFB;
@@ -1562,9 +1563,10 @@ void test_rejected_addressed_frames_require_valid_reselection() {
     const SettingsSnapshot selected = dev.getSettings();
     TEST_ASSERT_TRUE(selected.addressPointerKnown);
     TEST_ASSERT_EQUAL_HEX8(target, selected.addressPointer);
-    TEST_ASSERT_TRUE(selected.cachedWiperKnown && selected.cachedTconKnown);
-    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_WIPER0 ? bus.wiper : 0x42, selected.cachedWiper);
-    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_TCON0 ? bus.tcon : 0xFF, selected.cachedTcon);
+    TEST_ASSERT_EQUAL(target == cmd::REG_WIPER0, selected.cachedWiperKnown);
+    TEST_ASSERT_EQUAL(target == cmd::REG_TCON0, selected.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(readFakeReg(&bus, target),
+                           target == cmd::REG_WIPER0 ? selected.cachedWiper : selected.cachedTcon);
   }
 }
 
@@ -1642,8 +1644,10 @@ void test_address_pointer_guards_preserve_selection_until_transfer() {
   bus.failReadAfterCommandCall = bus.readCalls + 1;
   bus.readError = Status::Error(Err::I2C_TIMEOUT, "offline timeout");
   TEST_ASSERT_EQUAL_UINT8(Err::I2C_TIMEOUT, dev.readWiper(value).code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.readLastAddress(value).code);
-  TEST_ASSERT_EQUAL_UINT32(4, bus.readCalls);
+  TEST_ASSERT_EQUAL_UINT8(DriverState::OFFLINE, dev.state());
+  TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
+  TEST_ASSERT_EQUAL_UINT32(5, bus.readCalls);
   TEST_ASSERT_FALSE(dev.getSettings().addressPointerKnown);
 }
 
@@ -2223,7 +2227,7 @@ void test_offline_threshold() {
                           static_cast<uint8_t>(dev.state()));
 }
 
-void test_offline_blocks_normal_operations_without_bus_io() {
+void test_offline_blocks_no_operation() {
   FakeBus bus;
   Driver dev;
   Config cfg = makeConfig(bus);
@@ -2237,31 +2241,18 @@ void test_offline_blocks_normal_operations_without_bus_io() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                           static_cast<uint8_t>(dev.state()));
 
-  const uint32_t readsAfterOffline = bus.readCalls;
-  const uint32_t writesAfterOffline = bus.writeCalls;
-
-  st = dev.readWiper(value);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-
-  st = dev.writeWiper(0x44);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-
-  st = dev.incrementWiper();
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-
-  st = dev.readLastAddress(value);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-
-  // General Call is gated by config before driver state: a disabled helper
-  // reports UNSUPPORTED even while OFFLINE, because recover() cannot enable it.
-  st = dev.generalCallWriteWiper(0x44);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::UNSUPPORTED), static_cast<uint8_t>(st.code));
-
-  st = dev.restorePowerOnDefaults();
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE), static_cast<uint8_t>(st.code));
-
-  TEST_ASSERT_EQUAL_UINT32(readsAfterOffline, bus.readCalls);
-  TEST_ASSERT_EQUAL_UINT32(writesAfterOffline, bus.writeCalls);
+  TEST_ASSERT_TRUE(dev.writeWiper(0x44).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x44, bus.wiper);
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY),
+                          static_cast<uint8_t>(dev.state()));
+  TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+  TEST_ASSERT_TRUE(dev.incrementWiper().ok());
+  TEST_ASSERT_TRUE(dev.readLastAddress(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x45, value);
+  TEST_ASSERT_TRUE(dev.restorePowerOnDefaults().ok());
+  // The configuration still refuses a General Call.
+  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::UNSUPPORTED),
+                          static_cast<uint8_t>(dev.generalCallWriteWiper(0x44).code));
 }
 
 void test_recover_is_explicit_path_out_of_offline() {
@@ -2321,10 +2312,8 @@ void test_failed_recover_from_offline_reasserts_latch_after_partial_success() {
   TEST_ASSERT_TRUE(dev.consecutiveFailures() >= cfg.offlineThreshold);
 
   const uint32_t readsAfterRecover = bus.readCalls;
-  st = dev.readWiper(value);
-  TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::OFFLINE),
-                          static_cast<uint8_t>(st.code));
-  TEST_ASSERT_EQUAL_UINT32(readsAfterRecover, bus.readCalls);
+  TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+  TEST_ASSERT_EQUAL_UINT32(readsAfterRecover + 1U, bus.readCalls);
 }
 
 void test_offline_threshold_zero_normalizes_to_one() {
@@ -2374,8 +2363,7 @@ void test_hv31_wiper_readback_exceeding_resolution_is_rejected() {
   TEST_ASSERT_EQUAL_UINT32(3100u, dev.lastErrorMs());
 
   SettingsSnapshot snap = dev.getSettings();
-  TEST_ASSERT_TRUE(snap.cachedWiperKnown);
-  TEST_ASSERT_EQUAL_HEX8(cmd::WIPER_DEFAULT_7BIT, snap.cachedWiper);
+  TEST_ASSERT_FALSE(snap.cachedWiperKnown || snap.cachedTconKnown);
 }
 
 void test_tcon_readback_reserved_bits_must_be_high() {
@@ -2404,16 +2392,14 @@ void test_tcon_readback_reserved_bits_must_be_high() {
   TEST_ASSERT_EQUAL_UINT32(3200u, dev.lastErrorMs());
 
   SettingsSnapshot snap = dev.getSettings();
-  TEST_ASSERT_TRUE(snap.cachedTconKnown);
-  TEST_ASSERT_EQUAL_HEX8(cmd::TCON_DEFAULT, snap.cachedTcon);
+  TEST_ASSERT_FALSE(snap.cachedWiperKnown || snap.cachedTconKnown);
 
   st = dev.readLastAddress(value);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::REGISTER_MISMATCH),
                           static_cast<uint8_t>(st.code));
   TEST_ASSERT_EQUAL_UINT32(2u, dev.totalFailures());
   snap = dev.getSettings();
-  TEST_ASSERT_TRUE(snap.cachedTconKnown);
-  TEST_ASSERT_EQUAL_HEX8(cmd::TCON_DEFAULT, snap.cachedTcon);
+  TEST_ASSERT_FALSE(snap.cachedTconKnown || snap.addressPointerKnown);
 }
 
 void test_tracked_read_msb_mismatch_updates_health() {
@@ -2711,8 +2697,7 @@ void test_general_call_disabled_reports_unsupported_even_when_offline() {
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::OFFLINE),
                           static_cast<uint8_t>(dev.state()));
 
-  // recover() cannot enable a helper that configuration disabled, so the
-  // configuration gate must win over the OFFLINE latch.
+  // Only the configuration refuses, whatever the state is.
   const uint32_t writesBefore = bus.writeCalls;
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::UNSUPPORTED),
                           static_cast<uint8_t>(dev.generalCallWriteWiper(0x10).code));
@@ -2953,18 +2938,7 @@ void test_job_busy_offline_and_end_guards_are_bus_silent() {
   bus.readErrorRemaining = 1;
   uint8_t value = 0;
   TEST_ASSERT_EQUAL_UINT8(Err::I2C_ERROR, dev.readWiper(value).code);
-  for (JobType type : types) {
-    if (type != JobType::Recover) {
-      TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, startTestJob(dev, type).code);
-      TEST_ASSERT_EQUAL_UINT8(JobType::None, dev.getJobSnapshot().type);
-    }
-  }
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.startIncrementWiperJob(0).code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.startDecrementWiperJob(0).code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.generalCallWriteWiper(0x44).code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.generalCallWriteTcon(0xFF).code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.generalCallIncrementWiper().code);
-  TEST_ASSERT_EQUAL_UINT8(Err::OFFLINE, dev.generalCallDecrementWiper().code);
+  TEST_ASSERT_EQUAL_UINT8(DriverState::OFFLINE, dev.state());
   TEST_ASSERT_FALSE(dev.hardwareStateUncertain());
   TEST_ASSERT_EQUAL_UINT32(5, bus.readCalls);
   TEST_ASSERT_EQUAL_UINT32(0, bus.writeCalls);
@@ -3130,6 +3104,445 @@ void test_local_callback_errors_preserve_health_and_certainty() {
   }
 }
 
+namespace {
+
+void assertStatus(const Status& expected, const Status& actual) {
+  TEST_ASSERT_EQUAL_UINT8(expected.code, actual.code);
+  TEST_ASSERT_EQUAL_INT32(expected.detail, actual.detail);
+  TEST_ASSERT_EQUAL_STRING(expected.msg, actual.msg);
+}
+
+Config wireConfig(FakeWire& wire, uint8_t address, Resolution resolution) {
+  Config cfg;
+  cfg.i2cWrite = FakeWire::write;
+  cfg.i2cWriteRead = FakeWire::writeRead;
+  cfg.i2cUser = &wire;
+  cfg.nowMs = FakeWire::nowMs;
+  cfg.timeUser = &wire;
+  cfg.i2cAddress = address;
+  cfg.resolution = resolution;
+  return cfg;
+}
+
+void assertFrames(const FakeWire& wire, std::initializer_list<FakeWire::Frame> expected) {
+  TEST_ASSERT_EQUAL_size_t(expected.size(), wire.frames.size());
+  size_t index = 0;
+  for (const auto& frame : expected) {
+    const auto& actual = wire.frames[index++];
+    TEST_ASSERT_EQUAL_HEX8(frame.address, actual.address);
+    TEST_ASSERT_EQUAL_size_t(frame.asked, actual.asked);
+    TEST_ASSERT_EQUAL_size_t(frame.sent.size(), actual.sent.size());
+    TEST_ASSERT_EQUAL_HEX8_ARRAY(frame.sent.data(), actual.sent.data(), frame.sent.size());
+  }
+}
+
+void checkRecovery(bool job, DriverState start, Err secondRead, uint8_t threshold = 3) {
+  struct RecoveryBus : FakeBus {
+    Driver dev;
+    SettingsSnapshot beforeTcon;
+  } bus;
+  Driver& dev = bus.dev;
+  Config cfg = makeConfig(bus);
+  cfg.offlineThreshold = threshold;
+  // Observe synchronous recovery at the same boundary as a one-instruction poll.
+  cfg.i2cWriteRead = [](uint8_t addr, const uint8_t* tx, size_t len, uint8_t* rx,
+                        size_t asked, uint32_t timeout, void* user) {
+    auto& self = *static_cast<RecoveryBus*>(static_cast<FakeBus*>(user));
+    if (len == 1 && tx[0] == 0x4C && self.dev.isInitialized()) {
+      self.beforeTcon = self.dev.getSettings();
+      self.nowMs = 3000;
+    }
+    return fakeWriteRead(addr, tx, len, rx, asked, timeout, user);
+  };
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  const bool pending = start != DriverState::READY;
+  if (pending) {
+    bus.writeError = Status::Error(Err::I2C_TIMEOUT, "TCON applied", -61);
+    bus.writeErrorAfterMutationRemaining = 1;
+    assertStatus(bus.writeError, dev.writeTcon(0xF7));
+    TEST_ASSERT_EQUAL_HEX8(0xF7, bus.tcon);
+    TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
+  }
+  TEST_ASSERT_EQUAL_UINT8(start, dev.state());
+  bus.wiper = 0x26;
+  bus.nowMs = 2000;
+  if (secondRead != Err::OK) {
+    bus.failReadCall = bus.readCalls + 2;
+    bus.readError = Status::Error(secondRead, "TCON rejected", -62);
+  }
+
+  auto checkPartial = [&](const SettingsSnapshot& s) {
+    TEST_ASSERT_EQUAL_UINT8(start, s.state);
+    TEST_ASSERT_EQUAL_UINT8(start == DriverState::OFFLINE ? threshold : 0, s.consecutiveFailures);
+    TEST_ASSERT_EQUAL_UINT32(1, s.totalSuccess);
+    TEST_ASSERT_EQUAL_UINT32(pending ? 1 : 0, s.totalFailures);
+    TEST_ASSERT_EQUAL_UINT32(2000, s.lastOkMs);
+    TEST_ASSERT_EQUAL_UINT32(pending ? 1000 : 0, s.lastErrorMs);
+    assertStatus(pending ? bus.writeError : Status::Ok(), s.lastError);
+    TEST_ASSERT_TRUE(s.cachedWiperKnown);
+    TEST_ASSERT_EQUAL_HEX8(0x26, s.cachedWiper);
+    TEST_ASSERT_TRUE(s.addressPointerKnown);
+    TEST_ASSERT_EQUAL_HEX8(0x00, s.addressPointer);
+    // The Wiper is not at its last known value, so TCON is unproven in any case.
+    TEST_ASSERT_FALSE(s.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, s.cachedTcon);
+    TEST_ASSERT_TRUE(s.hardwareStateUncertain);
+    if (pending) {
+      assertStatus(bus.writeError, s.hardwareStateUncertainError);
+    } else {
+      TEST_ASSERT_EQUAL_UINT8(Err::REGISTER_MISMATCH, s.hardwareStateUncertainError.code);
+    }
+  };
+
+  Status result;
+  if (job) {
+    TEST_ASSERT_TRUE(dev.startRecoverJob().ok());
+    TEST_ASSERT_TRUE(dev.pollJob(10, 1).inProgress());
+    checkPartial(dev.getSettings());
+    result = dev.pollJob(11, 1);
+    const JobSnapshot done = dev.getJobSnapshot();
+    TEST_ASSERT_FALSE(done.active);
+    TEST_ASSERT_EQUAL(secondRead == Err::OK, done.registersValid);
+    assertStatus(result, done.status);
+  } else {
+    result = dev.recover();
+  }
+  checkPartial(bus.beforeTcon);
+  assertStatus(secondRead == Err::OK ? Status::Ok() : bus.readError, result);
+  TEST_ASSERT_EQUAL_UINT32(4, bus.readCalls);
+  const SettingsSnapshot after = dev.getSettings();
+  if (secondRead == Err::OK) {
+    TEST_ASSERT_EQUAL_UINT8(DriverState::READY, after.state);
+    TEST_ASSERT_EQUAL_UINT8(0, after.consecutiveFailures);
+    TEST_ASSERT_EQUAL_UINT32(2, after.totalSuccess);
+    TEST_ASSERT_EQUAL_UINT32(3000, after.lastOkMs);
+    TEST_ASSERT_TRUE(after.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(pending ? 0xF7 : 0xFF, after.cachedTcon);
+    TEST_ASSERT_FALSE(after.hardwareStateUncertain);
+  } else if (secondRead == Err::I2C_BUS) {
+    TEST_ASSERT_EQUAL_UINT8(threshold == 1 ? DriverState::OFFLINE : DriverState::DEGRADED,
+                            after.state);
+    TEST_ASSERT_EQUAL_UINT8(job && start == DriverState::OFFLINE ? 2 : 1, after.consecutiveFailures);
+    TEST_ASSERT_EQUAL_UINT32(1, after.totalSuccess);
+    TEST_ASSERT_EQUAL_UINT32(pending ? 2 : 1, after.totalFailures);
+    TEST_ASSERT_EQUAL_UINT32(2000, after.lastOkMs);
+    TEST_ASSERT_EQUAL_UINT32(3000, after.lastErrorMs);
+    assertStatus(bus.readError, after.lastError);
+    TEST_ASSERT_TRUE(after.hardwareStateUncertain);
+  } else {
+    checkPartial(after);
+    if (start == DriverState::DEGRADED) {
+      uint8_t value = 0;
+      TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+      TEST_ASSERT_EQUAL_UINT8(DriverState::READY, dev.state());
+      TEST_ASSERT_TRUE(dev.hardwareStateUncertain());
+      TEST_ASSERT_TRUE(dev.readTcon(value).ok());
+      TEST_ASSERT_EQUAL_HEX8(0xF7, value);
+      TEST_ASSERT_FALSE(dev.hardwareStateUncertain());
+    }
+  }
+}
+
+void checkFinishedPoll(bool fail) {
+  for (uint8_t budget : {0, 1, 5}) {
+    FakeBus bus;
+    Driver dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    if (fail) {
+      bus.failReadCall = bus.readCalls + 2;
+      bus.readError = Status::Error(Err::I2C_TIMEOUT, "snapshot TCON", -63);
+    }
+    TEST_ASSERT_TRUE(dev.startReadSnapshotJob().ok());
+    assertStatus(fail ? bus.readError : Status::Ok(), dev.pollJob(10, 2));
+    const JobSnapshot done = dev.getJobSnapshot();
+    TEST_ASSERT_FALSE(done.active);
+    TEST_ASSERT_EQUAL_UINT8(2, done.lastPollInstructions);
+    TEST_ASSERT_EQUAL_UINT8(fail ? 1 : 2, done.instructionsCompleted);
+    TEST_ASSERT_EQUAL(!fail, done.registersValid);
+    assertStatus(fail ? bus.readError : Status::Ok(), done.status);
+    const uint32_t calls = bus.readCalls + bus.writeCalls;
+
+    assertStatus(done.status, dev.pollJob(11, budget));
+    const JobSnapshot again = dev.getJobSnapshot();
+    TEST_ASSERT_EQUAL_UINT32(calls, bus.readCalls + bus.writeCalls);
+    TEST_ASSERT_EQUAL_UINT8(0, again.lastPollInstructions);
+    TEST_ASSERT_EQUAL_UINT8(done.type, again.type);
+    TEST_ASSERT_EQUAL(done.active, again.active);
+    TEST_ASSERT_EQUAL(done.outputChanging, again.outputChanging);
+    TEST_ASSERT_EQUAL_UINT8(done.instructionsPlanned, again.instructionsPlanned);
+    TEST_ASSERT_EQUAL_UINT8(done.instructionsCompleted, again.instructionsCompleted);
+    TEST_ASSERT_EQUAL(done.registersValid, again.registersValid);
+    TEST_ASSERT_EQUAL_HEX8(done.registers.wiper, again.registers.wiper);
+    TEST_ASSERT_EQUAL_HEX8(done.registers.tcon, again.registers.tcon);
+    assertStatus(done.status, again.status);
+  }
+}
+
+}  // namespace
+
+void test_degraded_recover_retains_state_on_local_tcon_rejection() {
+  for (Err error : {Err::INVALID_CONFIG, Err::INVALID_PARAM, Err::NOT_INITIALIZED, Err::UNSUPPORTED}) {
+    checkRecovery(false, DriverState::DEGRADED, error);
+  }
+}
+
+void test_degraded_recover_job_retains_state_on_local_tcon_rejection() {
+  for (Err error : {Err::INVALID_CONFIG, Err::INVALID_PARAM, Err::NOT_INITIALIZED, Err::UNSUPPORTED}) {
+    checkRecovery(true, DriverState::DEGRADED, error);
+  }
+}
+
+void test_recover_health_controls() {
+  for (bool job : {false, true}) {
+    checkRecovery(job, DriverState::READY, Err::UNSUPPORTED);
+    checkRecovery(job, DriverState::OFFLINE, Err::UNSUPPORTED, 1);
+    checkRecovery(job, DriverState::DEGRADED, Err::I2C_BUS);
+    checkRecovery(job, DriverState::READY, Err::I2C_BUS, 1);
+    checkRecovery(job, DriverState::OFFLINE, Err::I2C_BUS, 1);
+    checkRecovery(job, DriverState::DEGRADED, Err::OK);
+    checkRecovery(job, DriverState::OFFLINE, Err::OK, 1);
+  }
+}
+
+void test_repeat_poll_after_success_reports_zero_attempts() {
+  checkFinishedPoll(false);
+}
+
+void test_repeat_poll_after_failure_reports_zero_attempts() {
+  checkFinishedPoll(true);
+}
+
+void test_general_call_literal_frames_and_disabled_silence() {
+  FakeWire wire;
+  wire.chips = {{0x3C, 0x7F}, {0x3D, 0xFF}};
+  Driver dev;
+  Config cfg = wireConfig(wire, 0x3C, Resolution::Bits7);
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  wire.frames.clear();
+  TEST_ASSERT_EQUAL_UINT8(Err::UNSUPPORTED, dev.generalCallWriteWiper(0x44).code);
+  TEST_ASSERT_EQUAL_UINT8(Err::UNSUPPORTED, dev.generalCallWriteTcon(0x07).code);
+  TEST_ASSERT_EQUAL_UINT8(Err::UNSUPPORTED, dev.generalCallIncrementWiper().code);
+  TEST_ASSERT_EQUAL_UINT8(Err::UNSUPPORTED, dev.generalCallDecrementWiper().code);
+  TEST_ASSERT_TRUE(wire.frames.empty());
+
+  cfg.allowGeneralCall = true;
+  TEST_ASSERT_TRUE(dev.begin(cfg).ok());
+  wire.frames.clear();
+  TEST_ASSERT_TRUE(dev.generalCallWriteWiper(0x44).ok());
+  TEST_ASSERT_TRUE(dev.generalCallWriteTcon(0x07).ok());
+  TEST_ASSERT_TRUE(dev.generalCallIncrementWiper().ok());
+  for (const auto& chip : wire.chips) {
+    TEST_ASSERT_EQUAL_HEX8(0x45, chip.wiper);
+    TEST_ASSERT_EQUAL_HEX8(0xF7, chip.tcon);
+  }
+  TEST_ASSERT_TRUE(dev.generalCallDecrementWiper().ok());
+  TEST_ASSERT_TRUE(dev.generalCallWriteTcon(0xFB).ok());
+  for (const auto& chip : wire.chips) {
+    TEST_ASSERT_EQUAL_HEX8(0x44, chip.wiper);
+    TEST_ASSERT_EQUAL_HEX8(0xFB, chip.tcon);
+  }
+  assertFrames(wire, {{0x00, {0x80, 0x44}, 0}, {0x00, {0xC0, 0xF7}, 0},
+                      {0x00, {0x84}, 0}, {0x00, {0x88}, 0}, {0x00, {0xC0, 0xFB}, 0}});
+}
+
+void test_shared_wire_routes_jobs_and_isolates_timeout() {
+  FakeWire wire;
+  wire.chips = {{0x3C, 0x7F}, {0x3D, 0xFF}};
+  Driver a, b;
+  TEST_ASSERT_TRUE(a.begin(wireConfig(wire, 0x3C, Resolution::Bits7)).ok());
+  TEST_ASSERT_TRUE(b.begin(wireConfig(wire, 0x3D, Resolution::Bits8)).ok());
+  TEST_ASSERT_TRUE(a.writeWiper(0x7E).ok());
+  TEST_ASSERT_TRUE(b.writeWiper(0xD4).ok());
+  TEST_ASSERT_TRUE(a.writeTcon(0xF9).ok());
+  TEST_ASSERT_TRUE(b.writeTcon(0xFE).ok());
+  TEST_ASSERT_TRUE(a.incrementWiper(2).ok());
+  TEST_ASSERT_TRUE(b.decrementWiper(2).ok());
+  uint8_t value = 0;
+  TEST_ASSERT_TRUE(a.readWiper(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0x7F, value);
+  TEST_ASSERT_TRUE(b.readTcon(value).ok());
+  TEST_ASSERT_EQUAL_HEX8(0xFE, value);
+
+  TEST_ASSERT_TRUE(a.startReadSnapshotJob().ok());
+  TEST_ASSERT_TRUE(b.startReadSnapshotJob().ok());
+  TEST_ASSERT_TRUE(a.pollJob(10, 1).inProgress());
+  TEST_ASSERT_TRUE(b.pollJob(10, 1).inProgress());
+  auto checkPeer = [&](uint8_t pointer, uint32_t successes) {
+    const auto& peer = wire.chips[1];
+    TEST_ASSERT_EQUAL_HEX8(0xD2, peer.wiper);
+    TEST_ASSERT_EQUAL_HEX8(0xFE, peer.tcon);
+    TEST_ASSERT_EQUAL_HEX8(pointer, peer.pointer);
+    const SettingsSnapshot s = b.getSettings();
+    TEST_ASSERT_TRUE(s.cachedWiperKnown);
+    TEST_ASSERT_TRUE(s.cachedTconKnown);
+    TEST_ASSERT_TRUE(s.addressPointerKnown);
+    TEST_ASSERT_EQUAL_HEX8(0xD2, s.cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(0xFE, s.cachedTcon);
+    TEST_ASSERT_EQUAL_HEX8(pointer, s.addressPointer);
+    TEST_ASSERT_EQUAL_UINT8(DriverState::READY, s.state);
+    TEST_ASSERT_EQUAL_UINT32(successes, s.totalSuccess);
+    TEST_ASSERT_EQUAL_UINT32(0, s.totalFailures);
+    TEST_ASSERT_EQUAL_UINT8(0, s.consecutiveFailures);
+    TEST_ASSERT_TRUE(s.lastError.ok());
+    TEST_ASSERT_FALSE(s.hardwareStateUncertain);
+  };
+  checkPeer(0x00, 5);
+  wire.fault = {15, true, Status::Error(Err::I2C_TIMEOUT, "TCON response lost", -64)};
+  assertStatus(wire.fault.status, a.pollJob(11, 1));
+  TEST_ASSERT_FALSE(a.jobActive());
+  TEST_ASSERT_FALSE(a.getJobSnapshot().registersValid);
+  TEST_ASSERT_EQUAL_UINT8(1, a.getJobSnapshot().instructionsCompleted);
+  TEST_ASSERT_EQUAL_HEX8(0x7F, a.getJobSnapshot().registers.wiper);
+  TEST_ASSERT_EQUAL_HEX8(0xF9, wire.chips[0].tcon);
+  TEST_ASSERT_EQUAL_HEX8(0x04, wire.chips[0].pointer);
+  TEST_ASSERT_FALSE(a.getSettings().addressPointerKnown);
+  TEST_ASSERT_EQUAL_UINT8(DriverState::DEGRADED, a.state());
+  TEST_ASSERT_EQUAL_UINT32(1, a.totalFailures());
+  checkPeer(0x00, 5);
+  TEST_ASSERT_TRUE(b.jobActive());
+  TEST_ASSERT_TRUE(b.pollJob(11, 1).ok());
+  const JobSnapshot done = b.getJobSnapshot();
+  TEST_ASSERT_TRUE(done.registersValid);
+  TEST_ASSERT_EQUAL_HEX8(0xD2, done.registers.wiper);
+  TEST_ASSERT_EQUAL_HEX8(0xFE, done.registers.tcon);
+  checkPeer(0x04, 6);
+  TEST_ASSERT_EQUAL_UINT8(DriverState::DEGRADED, a.state());
+  assertFrames(wire, {
+      {0x3C, {0x0C}, 2}, {0x3C, {0x4C}, 2}, {0x3D, {0x0C}, 2}, {0x3D, {0x4C}, 2},
+      {0x3C, {0x00, 0x7E}, 0}, {0x3D, {0x00, 0xD4}, 0},
+      {0x3C, {0x40, 0xF9}, 0}, {0x3D, {0x40, 0xFE}, 0},
+      {0x3C, {0x04, 0x04}, 0}, {0x3D, {0x08, 0x08}, 0},
+      {0x3C, {0x0C}, 2}, {0x3D, {0x4C}, 2}, {0x3C, {0x0C}, 2}, {0x3D, {0x0C}, 2},
+      {0x3C, {0x4C}, 2}, {0x3D, {0x4C}, 2}});
+}
+
+void test_a1_capture_of_an_acknowledged_peer_write() {
+  FakeWire wire;
+  wire.chips = {{0x3C, 0x7F}, {0x3D, 0xFF}};
+  Driver peer;
+  TEST_ASSERT_TRUE(peer.begin(wireConfig(wire, 0x3D, Resolution::Bits8)).ok());
+  TEST_ASSERT_TRUE(peer.writeWiper(0x28).ok());
+  // Model DS80000649B issue 1 separately by feeding the ACKed bytes to A1.
+  const auto& sent = wire.frames.back().sent;
+  FakeChip& affected = wire.chips[0];
+  TEST_ASSERT_EQUAL_HEX8(0x3F, affected.wiper);
+  TEST_ASSERT_EQUAL_size_t(2, affected.write(sent.data(), sent.size()));
+  TEST_ASSERT_EQUAL_HEX8(0x28, affected.wiper);
+}
+
+void test_callback_clock_rollover_preserves_health_and_job_progress() {
+  struct Boundary { uint32_t before, after; };
+  for (const Boundary edge : {Boundary{0x7FFFFFFFu, 0x80000000u}, Boundary{0xFFFFFFFFu, 0u}}) {
+    FakeBus bus;
+    Driver dev;
+    TEST_ASSERT_TRUE(dev.begin(makeConfig(bus)).ok());
+    auto checkHealth = [&](uint32_t okMs, uint32_t errorMs, uint32_t successes,
+                           uint32_t failures, uint8_t streak) {
+      const auto s = dev.getSettings();
+      TEST_ASSERT_EQUAL_UINT32(okMs, s.lastOkMs);
+      TEST_ASSERT_EQUAL_UINT32(errorMs, s.lastErrorMs);
+      TEST_ASSERT_EQUAL_UINT32(successes, s.totalSuccess);
+      TEST_ASSERT_EQUAL_UINT32(failures, s.totalFailures);
+      TEST_ASSERT_EQUAL_UINT8(streak, s.consecutiveFailures);
+      TEST_ASSERT_EQUAL_UINT8(streak ? DriverState::DEGRADED : DriverState::READY, s.state);
+      assertStatus(failures ? bus.readError : Status::Ok(), s.lastError);
+    };
+    uint8_t value = 0;
+    bus.nowMs = edge.before - 1;
+    TEST_ASSERT_TRUE(dev.readWiper(value).ok());
+    checkHealth(edge.before - 1, 0, 1, 0, 0);
+    bus.nowMs = edge.before;
+    bus.readError = Status::Error(Err::I2C_TIMEOUT, "before boundary", -65);
+    bus.readErrorRemaining = 1;
+    assertStatus(bus.readError, dev.readWiper(value));
+    checkHealth(edge.before - 1, edge.before, 1, 1, 1);
+
+    TEST_ASSERT_TRUE(dev.startReadSnapshotJob().ok());
+    const uint32_t reads = bus.readCalls;
+    TEST_ASSERT_TRUE(dev.pollJob(10, 1).inProgress());
+    TEST_ASSERT_EQUAL_UINT32(reads + 1, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT8(1, dev.getJobSnapshot().lastPollInstructions);
+    TEST_ASSERT_EQUAL_UINT8(1, dev.getJobSnapshot().instructionsCompleted);
+    checkHealth(edge.before, edge.before, 2, 1, 0);
+    bus.nowMs = edge.after;
+    TEST_ASSERT_TRUE(dev.pollJob(11, 1).ok());
+    TEST_ASSERT_EQUAL_UINT32(reads + 2, bus.readCalls);
+    TEST_ASSERT_EQUAL_UINT8(1, dev.getJobSnapshot().lastPollInstructions);
+    TEST_ASSERT_EQUAL_UINT8(2, dev.getJobSnapshot().instructionsCompleted);
+    TEST_ASSERT_TRUE(dev.getJobSnapshot().registersValid);
+    checkHealth(edge.after, edge.before, 3, 1, 0);
+
+    bus.readError = Status::Error(Err::I2C_BUS, "after boundary", -66);
+    bus.readErrorRemaining = 1;
+    assertStatus(bus.readError, dev.readTcon(value));
+    checkHealth(edge.after, edge.after, 3, 2, 1);
+    bus.nowMs = edge.after + 1;
+    TEST_ASSERT_TRUE(dev.readTcon(value).ok());
+    checkHealth(edge.after + 1, edge.after, 4, 2, 0);
+  }
+}
+
+void test_chip_only_restart_then_step_and_read_only_recovery() {
+  struct Variant { Resolution resolution; uint8_t max, por, stepped; };
+  const Variant variants[] = {{Resolution::Bits7, 0x7F, 0x3F, 0x40},
+                              {Resolution::Bits8, 0xFF, 0x7F, 0x80}};
+  for (const auto& variant : variants) {
+    for (bool failTcon : {false, true}) {
+      FakeWire wire;
+      wire.chips.emplace_back(0x3C, variant.max);
+      FakeChip& chip = wire.chips[0];
+      Driver dev;
+      TEST_ASSERT_TRUE(dev.begin(wireConfig(wire, 0x3C, variant.resolution)).ok());
+      TEST_ASSERT_TRUE(dev.writeWiper(0x00).ok());
+      TEST_ASSERT_TRUE(dev.writeTcon(0xF5).ok());
+      TEST_ASSERT_EQUAL_HEX8(0x00, chip.wiper);
+      TEST_ASSERT_EQUAL_HEX8(0xF5, chip.tcon);
+      TEST_ASSERT_EQUAL_HEX8(0x04, chip.pointer);
+      const auto baseline = dev.getSettings();
+      TEST_ASSERT_TRUE(baseline.cachedWiperKnown);
+      TEST_ASSERT_TRUE(baseline.cachedTconKnown);
+      TEST_ASSERT_TRUE(baseline.addressPointerKnown);
+      TEST_ASSERT_EQUAL_HEX8(0x00, baseline.cachedWiper);
+      TEST_ASSERT_EQUAL_HEX8(0xF5, baseline.cachedTcon);
+      TEST_ASSERT_EQUAL_HEX8(0x04, baseline.addressPointer);
+
+      chip.restart();
+      TEST_ASSERT_TRUE(dev.isInitialized());
+      TEST_ASSERT_EQUAL_HEX8(variant.por, chip.wiper);
+      TEST_ASSERT_EQUAL_HEX8(0xFF, chip.tcon);
+      TEST_ASSERT_EQUAL_HEX8(0x00, chip.pointer);
+      wire.frames.clear();
+      TEST_ASSERT_TRUE(dev.incrementWiper().ok());
+      assertFrames(wire, {{0x3C, {0x04}, 0}});
+      TEST_ASSERT_EQUAL_HEX8(variant.stepped, chip.wiper);
+
+      if (failTcon) {
+        wire.fault = {3, false, Status::Error(Err::I2C_TIMEOUT, "TCON lost", -67)};
+        assertStatus(wire.fault.status, dev.recover());
+        assertFrames(wire, {{0x3C, {0x04}, 0}, {0x3C, {0x0C}, 2}, {0x3C, {0x4C}, 2}});
+        const auto partial = dev.getSettings();
+        TEST_ASSERT_EQUAL_UINT8(DriverState::DEGRADED, partial.state);
+        TEST_ASSERT_TRUE(partial.cachedWiperKnown);
+        TEST_ASSERT_EQUAL_HEX8(variant.stepped, partial.cachedWiper);
+        TEST_ASSERT_EQUAL_HEX8(0x00, chip.pointer);
+        TEST_ASSERT_FALSE(partial.addressPointerKnown);
+      }
+      wire.frames.clear();
+      TEST_ASSERT_TRUE(dev.recover().ok());
+      assertFrames(wire, {{0x3C, {0x0C}, 2}, {0x3C, {0x4C}, 2}});
+      const auto recovered = dev.getSettings();
+      TEST_ASSERT_EQUAL_UINT8(DriverState::READY, recovered.state);
+      TEST_ASSERT_TRUE(recovered.cachedWiperKnown);
+      TEST_ASSERT_TRUE(recovered.cachedTconKnown);
+      TEST_ASSERT_TRUE(recovered.addressPointerKnown);
+      TEST_ASSERT_EQUAL_HEX8(variant.stepped, recovered.cachedWiper);
+      TEST_ASSERT_EQUAL_HEX8(0xFF, recovered.cachedTcon);
+      TEST_ASSERT_EQUAL_HEX8(0x04, recovered.addressPointer);
+      TEST_ASSERT_EQUAL_HEX8(0x04, chip.pointer);
+    }
+  }
+}
+
 void test_wire_random_read_uses_repeated_start_and_distinct_addresses() {
   const uint8_t tx = 0x0C;
   const uint8_t data[] = {0, 0x45};
@@ -3189,6 +3602,8 @@ void test_esp32_wire_ambiguous_nack_preserves_uncertainty() {
   TEST_ASSERT_EQUAL_UINT32(1, Wire.endTransmissionCalls());
 }
 
+void runChipModelTests();  // test_chip_model.cpp
+
 int main() {
   UNITY_BEGIN();
 
@@ -3200,6 +3615,16 @@ int main() {
   RUN_TEST(test_step_chunk_boundaries_and_variant_saturation);
   RUN_TEST(test_seven_bit_wiper_job_rejects_out_of_range_without_io);
   RUN_TEST(test_local_callback_errors_preserve_health_and_certainty);
+  RUN_TEST(test_degraded_recover_retains_state_on_local_tcon_rejection);
+  RUN_TEST(test_degraded_recover_job_retains_state_on_local_tcon_rejection);
+  RUN_TEST(test_recover_health_controls);
+  RUN_TEST(test_repeat_poll_after_success_reports_zero_attempts);
+  RUN_TEST(test_repeat_poll_after_failure_reports_zero_attempts);
+  RUN_TEST(test_general_call_literal_frames_and_disabled_silence);
+  RUN_TEST(test_shared_wire_routes_jobs_and_isolates_timeout);
+  RUN_TEST(test_a1_capture_of_an_acknowledged_peer_write);
+  RUN_TEST(test_callback_clock_rollover_preserves_health_and_job_progress);
+  RUN_TEST(test_chip_only_restart_then_step_and_read_only_recovery);
   RUN_TEST(test_wire_random_read_uses_repeated_start_and_distinct_addresses);
   RUN_TEST(test_esp32_wire_ambiguous_nack_preserves_uncertainty);
 
@@ -3268,7 +3693,7 @@ int main() {
   RUN_TEST(test_recover_preserves_transport_status_detail);
   RUN_TEST(test_recover_keeps_uncertainty_until_all_unknown_registers_verified);
   RUN_TEST(test_offline_threshold);
-  RUN_TEST(test_offline_blocks_normal_operations_without_bus_io);
+  RUN_TEST(test_offline_blocks_no_operation);
   RUN_TEST(test_recover_is_explicit_path_out_of_offline);
   RUN_TEST(test_failed_recover_from_offline_reasserts_latch_after_partial_success);
   RUN_TEST(test_offline_threshold_zero_normalizes_to_one);
@@ -3288,6 +3713,8 @@ int main() {
   RUN_TEST(test_general_call_disabled_reports_unsupported_even_when_offline);
   RUN_TEST(test_terminal_mode_and_terminal_bits_round_trip);
   RUN_TEST(test_example_transport_maps_wire_errors_and_read_only_transactions);
+
+  runChipModelTests();
 
   return UNITY_END();
 }

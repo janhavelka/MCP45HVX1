@@ -108,6 +108,7 @@ jobs, `inProgress()` means another poll is needed.
 | Configure terminal connections | `setTerminalMode()`, `setTerminalEnabled()`, `setSoftwareShutdown()` |
 | Inspect register state | `readTerminalStatus()`, `readTcon()`, `readRegister()`, `readLastAddress()` |
 | Monitor health | `state()`, `lastError()`, `consecutiveFailures()`, `hardwareStateUncertain()` |
+| Handle a restart of the chip | `invalidateDeviceState()`, `recover()`, then write the values again |
 | Bound work per call | `startReadSnapshotJob()` or another job starter, then `pollJob()` and `getJobSnapshot()` |
 
 **Transport.** Supply both callbacks even for read-only use. Support
@@ -123,17 +124,24 @@ configuration. Copy it by value to retain a snapshot. Calling
 `pot.begin(pot.getConfig())` repeats initialization, including any writes
 enabled by `writeInitialWiper` or `writeInitialTcon`. Both default to false.
 
-**Failed transfers.** An ambiguous write failure sets
-`hardwareStateUncertain()`. Read back each affected register or call
-`recover()` before relying on its state. A failed addressed read can leave
-the selected register unknown. In that case `readLastAddress()` can return a
-byte, but cannot update either cache or verify a pending write.
+**Failed transfers.** A write that failed after it may have reached the chip
+sets `hardwareStateUncertain()`. The driver never repeats it. Read the register,
+write it again or call `recover()` before relying on it. Until then wiper steps
+return `STATE_UNKNOWN`. A failed addressed read can leave the selected register
+unknown. In that case `readLastAddress()` can return a byte, but cannot update
+either cache or verify a pending write.
 
-**Recovery.** Five consecutive tracked failures trigger `OFFLINE` by default.
-Normal I2C operations then return `Err::OFFLINE`. `probe()` can still check
-for a response, and `resetI2cState()` can run the optional bus-reset callback.
-Neither clears the latch. Use `recover()` or complete a `startRecoverJob()`
-job to read both registers and return to `READY`.
+**Restart of the chip.** If only the chip loses its supply, the wiper goes to
+half scale and all terminals are connected, and nothing reports it. One read
+that differs from the last known value also sets `hardwareStateUncertain()`.
+Call `invalidateDeviceState()` when the application learns of a supply failure
+itself. `recover()` reads both registers and writes nothing, so write your
+values again, the wiper before the terminals.
+
+**State.** Five failed transfers in a row set `OFFLINE` by default. This is a
+label: every call still sends, and the next good transfer sets `READY`.
+`recover()` and `startRecoverJob()` set `READY` only after both registers were
+read. `resetI2cState()` runs the optional bus-reset callback.
 
 See the [API contract](docs/MCP45HVX1_API_CONTRACT.md) for all status codes,
 job budgets, cache rules and limits of the nominal resistance calculations.

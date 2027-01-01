@@ -25,7 +25,8 @@ not change.
 | `INVALID_PARAM` | Invalid argument, unsupported register address or missing job when polling |
 | `UNSUPPORTED` | The operation is disabled by configuration or has no callback |
 | `BUSY` | A poll job is active |
-| `OFFLINE` | The driver is latched offline; recovery is required |
+| `OFFLINE` | No call returns it any more. `DriverState::OFFLINE` is a label |
+| `STATE_UNKNOWN` | A wiper step was refused without traffic because the wiper is unproven |
 | `IN_PROGRESS` | `pollJob()` has work remaining; call it again |
 | `DEVICE_NOT_FOUND` | Presence check saw a definite address NACK |
 | `REGISTER_MISMATCH` | Readback violates the register format, resolution or required power-on defaults |
@@ -127,32 +128,42 @@ the selection again, such as a successful addressed read.
 
 ## Uncertainty Model
 
-If a state-changing write reaches I2C and then fails ambiguously, the driver
-preserves the original `Status`, marks affected cache entries unknown, and sets
-`hardwareStateUncertain()`.
+Each register is known, unknown or unproven. An unproven register sets
+`hardwareStateUncertain()`. `hardwareStateUncertainError()` gives the
+reason. It happens in three ways:
 
-Uncertainty applies to Wiper/TCON/output-changing paths, including:
+- **A write failed after it may have reached the chip** (timeout, bus error,
+  data NACK, generic I2C error). The driver marks the register before the
+  write goes out, returns the original `Status` and never repeats the write.
+  After a multi-step or multi-command write none, some or all of it is done.
+  This covers every call that writes, including the startup writes of
+  `begin()`, jobs and General Call.
+- **A read differed from the last known value, or was not valid for its
+  register.** The chip has no identity register and no restart flag. A
+  difference is the only sign that it may have restarted alone, and a restart
+  changes the wiper, TCON and the address pointer together. So one difference
+  ends the trust in the other register too, and an invalid answer in both.
+- **The application called `invalidateDeviceState()`**, for example after the
+  supply of the chip failed or another driver sent a General Call. The call
+  sends nothing. While a job is active it returns `BUSY`.
 
-- Wiper writes, `writeWiperFraction()`, increments and decrements
-- TCON writes, terminal helpers, and TCON software-shutdown helpers
-- raw writes to Wiper0/TCON0
-- reset/default helpers that write volatile state
-- General Call Wiper/TCON/write/step helpers
+A read of a register, or a complete write to it, proves it again. `recover()`,
+`readSnapshot()` and their jobs read both registers and prove both.
+`resetI2cState()` proves nothing. A read that agrees with the last known value
+proves only its own register: after a restart with the wiper at half scale
+before, `readWiper()` agrees and the cached TCON is still wrong. Use
+`recover()` or `readSnapshot()` when the state matters. A restart between
+their two reads shows only at the next read.
 
-Validation failures before I2C access do not set uncertainty. Address NACK and
-device-not-found results are treated as no device accepting the transaction and
-do not set uncertainty. Timeouts, bus errors, data NACKs, and generic I2C errors
-after an attempted write can leave physical state uncertain.
+While the wiper is unproven, `incrementWiper()`, `decrementWiper()` and their
+jobs return `STATE_UNKNOWN` without traffic, because the result of a step
+depends on the old code. All other calls stay open. `writeWiper()` needs no old
+code.
 
-Within a session, clear uncertainty with either of the following.
-
-- a successful readback of each affected volatile register, or
-- a successful `recover()`/readback path that verifies all unknown affected
-  volatile state.
-
-`resetI2cState()` does not clear uncertainty. Both `end()` and a new `begin()`
-discard the previous session's cache, health, uncertainty and job state,
-even during an active job. Neither rolls back any writes already sent.
+Validation failures before I2C access, local callback rejections and a
+definite address NACK change nothing. Both `end()` and a new `begin()` discard
+the previous session's cache, health, uncertainty and job state, even during
+an active job. Neither rolls back any writes already sent.
 
 ## Begin And Startup Writes
 
@@ -185,18 +196,25 @@ the original error and preserves enough runtime state for `readWiper()`,
   state unchanged.
 - `resetI2cState()` returns `UNSUPPORTED` if no reset callback is configured.
   Once the callback starts, the address pointer is unknown even on failure.
-  A successful reset leaves health and the OFFLINE latch unchanged.
+  A successful reset leaves the driver state unchanged and proves no register.
 - `recover()` does not call `busReset`. It performs tracked Wiper and TCON
-  reads. Both must succeed before `recover()` returns OK and marks the driver
-  READY.
+  reads. Both must succeed for recovery to return OK and restore READY.
+  The starting state holds between reads.
+- `recover()` writes nothing. It proves that the chip answers and what it
+  holds. After a restart of the chip the application writes its values again.
 - `restorePowerOnDefaults()` writes Wiper 0 first, then TCON0. The default TCON
   connects every terminal, so writing it first would connect the terminals
-  while Wiper 0 still holds the previous code.
+  while Wiper 0 still holds the previous code. If the wiper write fails, TCON
+  is not written.
 - Each successful tracked read refreshes its register independently. If the
-  TCON read fails, the Wiper result stands and the TCON cache and any
-  pending TCON verification retain their previous state.
-- If recovery starts from OFFLINE and later fails, the OFFLINE latch is
-  restored.
+  TCON read fails, the Wiper result stands. TCON keeps its previous state, or
+  is unproven if the Wiper differed from its last known value.
+- When recovery starts from DEGRADED, a successful Wiper read resets
+  `consecutiveFailures` to zero. The state stays DEGRADED even if the TCON
+  callback rejects the request locally. The driver returns that status and
+  detail without counting a failure. A counted TCON failure starts a new
+  streak at one. A later successful tracked transfer can restore READY.
+- If recovery starts from OFFLINE, the latch holds until both reads succeed.
 
 ## State, Snapshots, And Helpers
 
@@ -213,7 +231,7 @@ the original error and preserves enough runtime state for `readWiper()`,
 - `isInitialized()` reports whether runtime config/transport state is retained.
   A failed optional startup write may leave this true for diagnostics.
 - `isOnline()` reports READY or DEGRADED even when a write still needs
-  verification. OFFLINE blocks normal bus operations until recovery.
+  verification. OFFLINE refuses no call. Any good transfer sets READY.
 - `lastOkMs()`, `lastErrorMs()`, `lastError()`, `consecutiveFailures()`,
   `totalFailures()`, and `totalSuccess()` expose tracked health information.
   Local `INVALID_CONFIG`, `INVALID_PARAM`, `NOT_INITIALIZED`, and
@@ -263,9 +281,10 @@ multi-step operations into bounded command chunks and run at most one chunk per
 poll. A direct Wiper set job is a single output-changing instruction.
 
 Polling before any job has been started, or after `begin()`/`end()` resets
-the job state, returns `INVALID_PARAM`. Once a job completes, repeated polls
-return its final status. A zero-step increment/decrement publishes its own
-successful completed snapshot.
+the job state, returns `INVALID_PARAM`. Polling a completed job with any
+budget returns its final status without bus traffic. It sets
+`lastPollInstructions` to zero and leaves the rest of the snapshot unchanged.
+A zero-step increment/decrement publishes its own successful completed snapshot.
 
 While a job is active, competing bus operations return `Err::BUSY` without
 issuing I2C traffic. Local argument checks may reject a request earlier.
@@ -280,9 +299,10 @@ mark affected cache entries unknown, and set hardware uncertainty using the
 same rules as synchronous writes. Read-side failures stop the job at the first
 failing instruction and do not mark hardware uncertainty by themselves.
 
-`startRecoverJob()` is the only job accepted while OFFLINE. When it starts from
-OFFLINE, the OFFLINE latch remains asserted after the first successful Wiper
-read and clears only after the second TCON read succeeds.
+Every job can start while OFFLINE. For a recover job the same rules as for
+`recover()` apply between polls. After the Wiper read succeeds, OFFLINE stays
+and a driver that started DEGRADED stays DEGRADED with zero consecutive
+failures. Both reads must succeed to restore READY.
 
 ## Raw Register And General Call Warnings
 
@@ -292,9 +312,8 @@ the only responder. A successful broadcast invalidates the affected cache
 and address pointer. The core General Call helpers are disabled unless
 `Config::allowGeneralCall` is explicitly true. When disabled, they return
 `UNSUPPORTED` without issuing bus traffic or changing cache/uncertainty state.
-The configuration gate is checked before the OFFLINE latch, so a disabled
-helper reports `UNSUPPORTED` rather than `OFFLINE` even on an offline driver —
-`recover()` cannot enable a helper that configuration disabled.
+Each broadcast can change every other device that takes the General Call. Call
+`invalidateDeviceState()` on the drivers of these devices.
 Production firmware must require isolated-bus evidence or a documented
 shared-bus risk acceptance before enabling output-changing General Call use.
 
