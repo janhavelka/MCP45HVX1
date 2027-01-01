@@ -165,6 +165,26 @@ definite address NACK change nothing. Both `end()` and a new `begin()` discard
 the previous session's cache, health, uncertainty and job state, even during
 an active job. Neither rolls back any writes already sent.
 
+## Several Commands In One Transfer
+
+`sendCommands()` sends writes and steps without a Stop between them
+(DS20005304B §7.4.2, §7.6, §7.7). It checks the whole group first and sends
+nothing if one command is wrong. The chip carries out each command at its own
+acknowledge, so the group is not atomic: the output passes through every value
+in between, and a transfer that failed can have done none, some or all of it.
+The driver cannot tell how many. Every register of the group is then unproven.
+
+`sendCommands()` is not refused while the wiper is unproven. A group that
+writes the wiper proves it. Steps alone do not.
+
+`readContinuous()` reads one register several times in one transfer
+(§7.5.2). The data sheet does not say that the chip moves to another register,
+so every value must be valid for the selected one. The output changes only if
+all values are good.
+
+Both calls send at most 64 bytes, or receive at most 64 bytes. A transport
+with a smaller buffer must refuse the transfer before it starts.
+
 ## Begin And Startup Writes
 
 `begin()` copies its argument before resetting driver state. It then validates

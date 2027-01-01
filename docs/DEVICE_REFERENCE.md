@@ -88,11 +88,17 @@ says the device ignores them.
   Wiper register steps toward its limit after each command ACK. The datasheet sets no limit on
   the number of repeats; `cmd::MAX_COMMAND_CHUNK` bounds what the driver emits
   so one transaction fits a typical transport buffer.
+- **Continuous write** (§7.4.2, Figure 7-3): `S, addr+W, cmd, data [, cmd, data ...], P`.
+  Writes to both registers and steps can follow each other. Each data byte is
+  stored at its own ACK.
 - **Random read** (§7.5, Figure 7-5): `S, addr+W, cmd(read), Sr, addr+R,
   byte0, byte1, NACK, P`.
 - **Read from last address** (Figure 7-4): `S, addr+R, byte0, byte1, NACK, P`
   — no write phase and no command byte at all. The driver issues this as a
   write-read with a zero-length TX phase.
+
+- **Continuous read** (§7.5.2, Figure 7-6): the host acknowledges `byte1` and
+  the chip sends the next two bytes.
 
 Each register read returns a two-byte frame (§7.5). The driver enforces
 `byte0 == 0x00` by default (`Config::requireReadMsbZero`) and returns `byte1`
@@ -101,7 +107,7 @@ as the register value. This holds for TCON0 as well as Wiper 0.
 The device retains its memory address pointer across Repeated Start and Stop
 (Figure 7-4 Note 3) and resets it to `0x00` on POR/BOR (Note 4). The datasheet
 never states that continuous reads auto-increment the pointer, so the driver
-does not assume it.
+expects every value of `readContinuous()` from the same register.
 
 The device does not stretch SCL (§6.2.2). A Stop condition resets the I2C
 interface of every MCP45HVX1 on the bus (§6.2.1.5).
@@ -269,7 +275,8 @@ before claiming analog, high-voltage, or safe-load behavior.
 | High-Speed | 1.7 MHz | 400 pF | 4.5-5.5 V |
 | High-Speed | 3.4 MHz | 100 pF | 4.5-5.5 V |
 
-High-Speed mode is entered with the HS master code, which the device detects
+The driver has no call for High-Speed mode: the controller sends the code, so it
+belongs to the bus driver. High-Speed mode is entered with the HS master code, which the device detects
 but does not ACK, and exits on the next Stop (§6.2.6). §5.2.4 additionally
 requires `VL − V− ≥ 2.7 V` for the interface to run at its maximum frequency.
 

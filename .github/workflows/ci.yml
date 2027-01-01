@@ -80,6 +80,9 @@ jobs:
       - name: Enforce core timing guard
         run: python tools/check_core_timing_guard.py
 
+      - name: Check driver tables
+        run: python tools/check_driver_tables.py
+
       - name: Enforce ESP-IDF example contract
         run: python tools/check_idf_example_contract.py
 

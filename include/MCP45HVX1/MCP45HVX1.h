@@ -46,6 +46,13 @@ struct RegisterSnapshot {
   uint8_t tcon = 0;  ///< Volatile TCON0 register
 };
 
+/// One command of MCP45HVX1::sendCommands().
+struct RegisterCommand {
+  cmd::Command command = cmd::Command::WriteData; ///< WriteData, Increment or Decrement.
+  uint8_t reg = cmd::REG_WIPER0; ///< REG_WIPER0 or REG_TCON0. Steps exist only for the wiper.
+  uint8_t value = 0;             ///< Register value, only for WriteData.
+};
+
 /// Active or most recently completed poll-job type.
 enum class JobType : uint8_t {
   None,            ///< No job has been started.
@@ -151,7 +158,7 @@ struct SettingsSnapshot {
 /// Failed writes. A write that failed after it may have reached the chip has an
 /// unknown effect. The driver marks the register and never repeats the write.
 /// Wiper steps then return STATE_UNKNOWN, because their result depends on the
-/// old code. Reads, complete writes, General Call and recover()
+/// old code. Reads, complete writes, sendCommands(), General Call and recover()
 /// stay open.
 ///
 /// Time. A direct call takes at most its number of transfers times
@@ -172,6 +179,7 @@ struct SettingsSnapshot {
 /// | incrementWiper(), decrementWiper(), startIncrementWiperJob(), startDecrementWiperJob() | Wiper, up to 255 steps | writeWiper() with the old code, opposite steps are wrong after an end stop |
 /// | writeTcon(), setTerminalEnabled(), setSoftwareShutdown(), setTerminalMode(), startSetTerminalJob() | TCON | writeTcon() with the old value |
 /// | writeRegister() | The given register | The same call with the old value |
+/// | sendCommands() | The given registers and steps, one after the other | Write the old values |
 /// | restorePowerOnDefaults(), resetToDefaults() | Wiper to half scale, then TCON FFh: all terminals connected | Write the old values |
 /// | pollJob() | The writes of the active job | See the start call |
 /// | generalCallWriteWiper(), generalCallWriteTcon(), generalCallIncrementWiper(), generalCallDecrementWiper() | The register of every device on the bus that takes the General Call | The driver of each device writes its old value |
@@ -598,6 +606,28 @@ public:
   /// mark affected volatile cache unknown and set hardwareStateUncertain().
   Status writeRegister(uint8_t reg, uint8_t value);
 
+  /// Send several commands in one transfer without a Stop between them
+  /// (DS20005304B 7.4.2, 7.6, 7.7). The chip carries out each command at its own
+  /// acknowledge, so the group is not atomic: the output passes through every
+  /// value in between. The whole group is checked before anything is sent.
+  /// After a failure none, the first ones or all of them are done. The transfer
+  /// does not tell how many, so each register of the group is unproven. The
+  /// group is never repeated. Not refused while the wiper is unproven.
+  /// @param commands Commands in their order. TCON values are sanitized.
+  /// @param count Number of commands. A write takes two bytes, a step one, all
+  /// together at most cmd::MAX_COMMAND_CHUNK.
+  /// @return Status::Ok() when every command was acknowledged, or INVALID_PARAM
+  /// without traffic, with the index of the first wrong command as detail.
+  Status sendCommands(const RegisterCommand* commands, size_t count);
+
+  /// Read one register several times in one transfer (DS20005304B 7.5.2).
+  /// The chip keeps the selected register, so every value is a new reading of it.
+  /// @param reg Register address; only implemented volatile registers are accepted.
+  /// @param values Receives count bytes, changed only after success.
+  /// @param count 1 to cmd::MAX_READS. The transport receives two bytes for each.
+  /// @return Status::Ok() when every value has the format of this register.
+  Status readContinuous(uint8_t reg, uint8_t* values, size_t count);
+
   /// Read the register addressed by the device's current address pointer.
   /// With a known selection, validate and verify that register. With an
   /// unknown selection, check only the frame and return its low byte without
@@ -661,6 +691,7 @@ private:
   Status _sendWiperStepCommand(cmd::Command command, uint8_t steps);
   Status _generalCallWrite(uint8_t commandByte, const uint8_t* data);
   Status _checkFrame(const uint8_t* rx, uint8_t reg, bool regKnown) const;
+  Status _readFramesRaw(uint8_t reg, uint8_t* rx, size_t frames);
 
   struct ActiveJob {
     JobSnapshot snapshot;

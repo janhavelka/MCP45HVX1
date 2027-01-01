@@ -34,7 +34,13 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   It sends nothing and makes Wiper, TCON and the address pointer unknown.
 - `Err::STATE_UNKNOWN` as value 16. `Err::OFFLINE` keeps value 15, but no call
   returns it.
-- A table of all calls that write in the class documentation.
+- `sendCommands()`: several writes and steps in one transfer without a Stop
+  between them. The chip carries them out one by one, so a failed group can be
+  partly done.
+- `readContinuous()`: one register up to 32 times in one transfer.
+- A table of all calls that write in the class documentation, and a table of
+  the chip functions in the README. `tools/check_driver_tables.py` compares both,
+  and the literal test of all constants, with the code.
 - Native regressions for register selection, pending write verification,
   configuration reuse, recovery, command framing and both resolutions.
 - Host-side CLI and tooling tests, a strict Doxygen public API check and

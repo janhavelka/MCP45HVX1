@@ -136,6 +136,10 @@ static constexpr uint8_t TCON_WIPER_FLOATING =
 /// smaller buffer must reject oversized writes rather than truncate them.
 static constexpr size_t MAX_COMMAND_CHUNK = 64;
 
+/// Maximum values of one continuous read, two bytes each. A bound of the driver
+/// like MAX_COMMAND_CHUNK, not of the chip.
+static constexpr size_t MAX_READS = MAX_COMMAND_CHUNK / READ_RESPONSE_LEN;
+
 // ============================================================================
 // General Call Commands
 // ============================================================================

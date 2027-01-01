@@ -646,6 +646,87 @@ Status MCP45HVX1::writeRegister(uint8_t reg, uint8_t value) {
   return _writeRegisterTracked(reg, value);
 }
 
+Status MCP45HVX1::sendCommands(const RegisterCommand* commands, size_t count) {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+  }
+  if (_job.snapshot.active) {
+    return _jobBusyStatus();
+  }
+  if (commands == nullptr || count == 0) {
+    return Status::Error(Err::INVALID_PARAM, "No commands");
+  }
+
+  uint8_t payload[cmd::MAX_COMMAND_CHUNK] = {};
+  size_t len = 0;
+  bool wiper = false;
+  bool tcon = false;
+  for (size_t i = 0; i < count; ++i) {
+    const RegisterCommand& c = commands[i];
+    const bool isWrite = c.command == cmd::Command::WriteData;
+    const bool isStep =
+        c.command == cmd::Command::Increment || c.command == cmd::Command::Decrement;
+    const bool isWiper = c.reg == cmd::REG_WIPER0;
+    if (isWiper ? !(isStep || (isWrite && _isValidWiperCode(c.value, _config.resolution)))
+                : !(isWrite && c.reg == cmd::REG_TCON0)) {
+      return Status::Error(Err::INVALID_PARAM, "Command, register or value not valid",
+                           static_cast<int32_t>(i));
+    }
+    if (len + (isWrite ? 2U : 1U) > sizeof(payload)) {
+      return Status::Error(Err::INVALID_PARAM, "Too many commands for one transfer",
+                           static_cast<int32_t>(i));
+    }
+    payload[len++] = cmd::makeCommand(c.reg, c.command);
+    if (isWrite) {
+      payload[len++] = isWiper ? c.value : sanitizeTcon(c.value);
+    }
+    (isWiper ? wiper : tcon) = true;
+  }
+
+  const Status st =
+      _updateHealth(_writeState(_config.i2cAddress, payload, len, wiper, tcon));
+  if (!st.ok()) {
+    return st;
+  }
+  for (size_t i = 0; i < count; ++i) {
+    const RegisterCommand& c = commands[i];
+    if (c.command == cmd::Command::WriteData) {
+      _syncRegister(c.reg, c.reg == cmd::REG_WIPER0 ? c.value : sanitizeTcon(c.value));
+    } else {
+      _predictSteps(c.command, 1);
+    }
+    _addressPointer = c.reg;
+  }
+  _trust.pointerKnown = true;
+  return Status::Ok();
+}
+
+Status MCP45HVX1::readContinuous(uint8_t reg, uint8_t* values, size_t count) {
+  if (!_initialized) {
+    return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
+  }
+  if (_job.snapshot.active) {
+    return _jobBusyStatus();
+  }
+  if (!_isValidRegister(reg)) {
+    return Status::Error(Err::INVALID_PARAM, "Register address is reserved");
+  }
+  if (values == nullptr || count == 0 || count > cmd::MAX_READS) {
+    return Status::Error(Err::INVALID_PARAM, "Invalid number of reads");
+  }
+
+  uint8_t rx[cmd::MAX_READS * cmd::READ_RESPONSE_LEN] = {};
+  const Status st = _updateHealth(_readFramesRaw(reg, rx, count));
+  for (size_t i = 0; i < count; ++i) {
+    const uint8_t value = rx[i * cmd::READ_RESPONSE_LEN + cmd::READ_LSB_INDEX];
+    _acceptReadback(reg, value, st);
+    if (st.ok()) {
+      values[i] = value;
+    }
+  }
+  return st;
+}
+
 Status MCP45HVX1::readLastAddress(uint8_t& value) {
   if (!_initialized) {
     return Status::Error(Err::NOT_INITIALIZED, "begin() not called");
@@ -897,13 +978,18 @@ Status MCP45HVX1::_writeState(uint8_t addr, const uint8_t* buf, size_t len,
 // ===========================================================================
 
 Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
-  if (!_isValidRegister(reg)) {
-    return Status::Error(Err::INVALID_PARAM, "Register address is reserved");
-  }
-
-  const uint8_t command = cmd::makeCommand(reg, cmd::Command::ReadData);
   uint8_t rx[cmd::READ_RESPONSE_LEN] = {};
-  Status st = _i2cWriteReadRaw(_config.i2cAddress, &command, 1, rx, sizeof(rx));
+  const Status st = _readFramesRaw(reg, rx, 1);
+  if (st.ok()) {
+    value = rx[cmd::READ_LSB_INDEX];
+  }
+  return st;
+}
+
+Status MCP45HVX1::_readFramesRaw(uint8_t reg, uint8_t* rx, size_t frames) {
+  const uint8_t command = cmd::makeCommand(reg, cmd::Command::ReadData);
+  Status st = _i2cWriteReadRaw(_config.i2cAddress, &command, 1, rx,
+                               frames * cmd::READ_RESPONSE_LEN);
   if (!st.ok()) {
     // A combined transfer can fail after the device accepted the command.
     if (!isLocalRejection(st.code)) {
@@ -916,11 +1002,12 @@ Status MCP45HVX1::_readRegisterRaw(uint8_t reg, uint8_t& value) {
   if (_addressPointer != reg) {
     _trust.pointerKnown = false;
   }
-  st = _checkFrame(rx, reg, true);
-  if (!st.ok()) {
-    return st;
+  for (size_t i = 0; i < frames; ++i) {
+    st = _checkFrame(rx + i * cmd::READ_RESPONSE_LEN, reg, true);
+    if (!st.ok()) {
+      return st;
+    }
   }
-  value = rx[cmd::READ_LSB_INDEX];
   _trust.pointerKnown = true;
   _addressPointer = reg;
   return Status::Ok();

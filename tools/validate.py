@@ -33,6 +33,7 @@ def main() -> int:
     run([python, "tools/check_cli_contract.py"])
     run([python, "tools/check_idf_example_contract.py"])
     run([python, "tools/check_core_timing_guard.py"])
+    run([python, "tools/check_driver_tables.py"])
     run([python, "tools/check_generated_artifacts.py"])
     run([python, "tools/test_run_hil_mcp45hvx1_parser.py"])
     run([python, "tools/test_contract_tools.py"])

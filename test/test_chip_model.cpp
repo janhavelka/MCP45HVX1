@@ -65,7 +65,7 @@ bool equal(const SettingsSnapshot& a, const SettingsSnapshot& b) {
          a.addressPointerKnown == b.addressPointerKnown && a.addressPointer == b.addressPointer;
 }
 
-// Every constant of CommandTable.h with its literal value.
+// Every constant of CommandTable.h with its literal value. tools/check_driver_tables.py finds a constant without a row.
 void test_command_table_matches_the_data_sheet() {
   struct Row { const char* name; uint32_t value; uint32_t literal; const char* place; };
 #define CONSTANT(name, literal, place) {#name, cmd::name, literal, "DS20005304B " place}
@@ -98,6 +98,7 @@ void test_command_table_matches_the_data_sheet() {
       CONSTANT(TCON_RHEOSTAT_A_TO_W, 0xFEU, "Register 4-1"),
       CONSTANT(TCON_WIPER_FLOATING, 0xFDU, "Register 4-1"),
       CONSTANT(MAX_COMMAND_CHUNK, 64U, "no limit in 7.4.2 and 7.6, bound of the driver"),
+      CONSTANT(MAX_READS, 32U, "no limit in 7.5.2, bound of the driver"),
       CONSTANT(GC_WRITE_WIPER0, 0x80U, "Table 6-3"),
       CONSTANT(GC_WRITE_TCON0, 0xC0U, "Table 6-3"),
       CONSTANT(GC_INCREMENT_WIPER0, 0x84U, "Table 6-3"),
@@ -200,11 +201,13 @@ void test_offline_refuses_no_call() {
       {[](Driver& d) { uint8_t v; return d.readTcon(v); }},
       {[](Driver& d) { uint8_t v; return d.readRegister(0x04, v); }},
       {[](Driver& d) { uint8_t v; return d.readLastAddress(v); }},
+      {[](Driver& d) { uint8_t v[2]; return d.readContinuous(0x00, v, 2); }},
       {[](Driver& d) { RegisterSnapshot s; return d.readSnapshot(s); }},
       {[](Driver& d) { return d.writeWiper(0x11); }},
       {[](Driver& d) { return d.writeTcon(0xF0); }},
       {[](Driver& d) { return d.incrementWiper(); }},
       {[](Driver& d) { return d.decrementWiper(); }},
+      {[](Driver& d) { const RegisterCommand c; return d.sendCommands(&c, 1); }},
       {[](Driver& d) { return d.setTerminalMode(TerminalMode::Shutdown); }},
       {[](Driver& d) { return d.setTerminalEnabled(Terminal::W, false); }},
       {[](Driver& d) { return d.restorePowerOnDefaults(); }},
@@ -267,13 +270,13 @@ void test_refused_calls_and_probes_do_not_count() {
   TEST_ASSERT_EQUAL_UINT32(305, b.dev.totalFailures());
 }
 
-enum class Proof { Read, Write, Recover, Snapshot, Job };
+enum class Proof { Read, Write, Commands, Recover, Snapshot, Job };
 
 // A write that failed after it may have reached the chip: unknown until a read or a complete write of this register.
 void test_failed_write_is_unproven_until_read_or_written() {
   for (const bool isTaken : {false, true}) {
     for (const uint8_t reg : {uint8_t{0x00}, uint8_t{0x04}}) {
-      for (const Proof proof : {Proof::Read, Proof::Write, Proof::Recover, Proof::Snapshot, Proof::Job}) {
+      for (const Proof proof : {Proof::Read, Proof::Write, Proof::Commands, Proof::Recover, Proof::Snapshot, Proof::Job}) {
         for (const Err code : {Err::I2C_TIMEOUT, Err::I2C_ERROR, Err::I2C_BUS, Err::I2C_NACK_DATA}) {
           Bench b;
           b.begin();
@@ -307,9 +310,11 @@ void test_failed_write_is_unproven_until_read_or_written() {
 
           uint8_t value = 0;
           RegisterSnapshot snapshot;
+          const RegisterCommand command{cmd::Command::WriteData, reg, 0xF3};
           switch (proof) {
             case Proof::Read: GOOD(b.dev.readRegister(reg, value)); break;
             case Proof::Write: GOOD(b.dev.writeRegister(reg, 0xF3)); break;
+            case Proof::Commands: GOOD(b.dev.sendCommands(&command, 1)); break;
             case Proof::Recover: GOOD(b.dev.recover()); break;
             case Proof::Snapshot: GOOD(b.dev.readSnapshot(snapshot)); break;
             case Proof::Job: GOOD(b.dev.startRecoverJob()); GOOD(b.dev.pollJob(0, 2)); break;
@@ -320,7 +325,7 @@ void test_failed_write_is_unproven_until_read_or_written() {
           TEST_ASSERT_TRUE(after.cachedWiperKnown && after.cachedTconKnown);
           TEST_ASSERT_EQUAL_HEX8(b.chip().wiper, after.cachedWiper);
           TEST_ASSERT_EQUAL_HEX8(b.chip().tcon, after.cachedTcon);
-          const bool isWritten = proof == Proof::Write;
+          const bool isWritten = proof == Proof::Write || proof == Proof::Commands;
           TEST_ASSERT_EQUAL_HEX8(isWritten ? 0xF3 : isTaken ? 0xF2 : 0xF1, reg == 0x00 ? b.chip().wiper : b.chip().tcon);
           unsigned repeats = 0;
           for (size_t i = sent; i < b.wire.frames.size(); ++i) repeats += b.wire.frames[i].sent == Bytes{static_cast<uint8_t>(reg << 4), 0xF2};
@@ -358,7 +363,8 @@ bool wasUnproven = false;
 void test_state_is_marked_before_the_write_goes_out() {
   const struct { Status (*call)(Driver&); } calls[] = {
       {[](Driver& d) { return d.writeWiper(0x11); }},       {[](Driver& d) { return d.writeTcon(0xF1); }},
-      {[](Driver& d) { return d.incrementWiper(); }},       {[](Driver& d) { return d.generalCallWriteTcon(0xF0); }},
+      {[](Driver& d) { return d.incrementWiper(); }},       {[](Driver& d) { const RegisterCommand c; return d.sendCommands(&c, 1); }},
+      {[](Driver& d) { return d.generalCallWriteTcon(0xF0); }},
   };
   for (const auto& row : calls) {
     Bench b;
@@ -567,25 +573,163 @@ void test_restore_defaults_stops_after_a_failed_wiper_write() {
   b.expectFrame(2, 0x3C, {0x40, 0xFF});
 }
 
+void test_commands_in_one_transfer() {
+  Bench b;
+  b.begin();
+  const RegisterCommand mixed[] = {
+      {cmd::Command::Increment, 0x00, 0}, {cmd::Command::Decrement, 0x00, 0}, {cmd::Command::WriteData, 0x00, 0x22}, {cmd::Command::WriteData, 0x04, 0x07}};
+  GOOD(b.dev.sendCommands(mixed, 4));
+  TEST_ASSERT_EQUAL_UINT32(1, b.wire.frames.size());
+  b.expectFrame(0, 0x3C, {0x04, 0x08, 0x00, 0x22, 0x40, 0xF7});
+  TEST_ASSERT_EQUAL_HEX8(0x22, b.chip().wiper);
+  TEST_ASSERT_EQUAL_HEX8(0xF7, b.chip().tcon);
+  SettingsSnapshot s = b.dev.getSettings();
+  TEST_ASSERT_TRUE(s.cachedWiperKnown && s.cachedTconKnown && s.addressPointerKnown);
+  TEST_ASSERT_EQUAL_HEX8(0x22, s.cachedWiper);
+  TEST_ASSERT_EQUAL_HEX8(0xF7, s.cachedTcon);
+  TEST_ASSERT_EQUAL_HEX8(0x04, s.addressPointer);
+
+  const RegisterCommand writes[] = {{cmd::Command::WriteData, 0x00, 0x22}, {cmd::Command::WriteData, 0x04, 0xF7}, {cmd::Command::WriteData, 0x00, 0x33}, {cmd::Command::Increment, 0x00, 0}};
+  GOOD(b.dev.sendCommands(writes, 4));
+  b.expectFrame(1, 0x3C, {0x00, 0x22, 0x40, 0xF7, 0x00, 0x33, 0x04});
+  TEST_ASSERT_EQUAL_HEX8(0x34, b.dev.getSettings().cachedWiper);
+  TEST_ASSERT_EQUAL_HEX8(0x00, b.dev.getSettings().addressPointer);
+
+  // Not refused with an unproven wiper, and steps alone prove nothing.
+  GOOD(b.dev.invalidateDeviceState());
+  GOOD(b.dev.sendCommands(mixed, 1));
+  TEST_ASSERT_FALSE(b.trusts(0x00) || b.trusts(0x04));
+  TEST_ASSERT_TRUE(b.dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_TRUE(b.dev.hardwareStateUncertain());
+  GOOD(b.dev.sendCommands(mixed, 4));
+  TEST_ASSERT_FALSE(b.dev.hardwareStateUncertain());
+}
+
+void test_commands_are_checked_before_the_transfer() {
+  Bench b(false);
+  b.begin();
+  const SettingsSnapshot before = b.dev.getSettings();
+  const RegisterCommand good{cmd::Command::WriteData, 0x00, 0x7F};
+  const RegisterCommand bad[] = {{cmd::Command::WriteData, 0x00, 0x80}, {cmd::Command::ReadData, 0x00, 0},  {cmd::Command::WriteData, 0x01, 0},
+                                 {cmd::Command::Increment, 0x04, 0},    {cmd::Command::Decrement, 0x04, 0}, {cmd::Command::ReadData, 0x04, 0},
+                                 {static_cast<cmd::Command>(4), 0x00, 0}};
+  for (const RegisterCommand& c : bad) {
+    const RegisterCommand group[] = {good, c, good};
+    const Status st = b.dev.sendCommands(group, 3);
+    EQUAL_CODE(Err::INVALID_PARAM, st);
+    TEST_ASSERT_EQUAL_INT32(1, st.detail);
+  }
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.sendCommands(nullptr, 1));
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.sendCommands(&good, 0));
+  TEST_ASSERT_TRUE(b.wire.frames.empty());
+  TEST_ASSERT_TRUE(equal(before, b.dev.getSettings()));
+
+  std::vector<RegisterCommand> many(32, good);  // 64 bytes
+  GOOD(b.dev.sendCommands(many.data(), many.size()));
+  TEST_ASSERT_EQUAL_UINT32(64, b.wire.frames[0].sent.size());
+  many.push_back({cmd::Command::Increment, 0x00, 0});
+  Status st = b.dev.sendCommands(many.data(), many.size());
+  EQUAL_CODE(Err::INVALID_PARAM, st);
+  TEST_ASSERT_EQUAL_INT32(32, st.detail);
+  many.assign(63, {cmd::Command::Increment, 0x00, 0});
+  many.push_back(good);
+  st = b.dev.sendCommands(many.data(), many.size());
+  EQUAL_CODE(Err::INVALID_PARAM, st);
+  TEST_ASSERT_EQUAL_INT32(63, st.detail);
+  TEST_ASSERT_EQUAL_UINT32(1, b.wire.frames.size());
+}
+
+// Each command works at its own acknowledge. The transfer does not tell how many were done.
+void test_commands_cut_off_at_each_byte() {
+  const RegisterCommand group[] = {{cmd::Command::Increment, 0x00, 0}, {cmd::Command::WriteData, 0x00, 0x22}, {cmd::Command::WriteData, 0x04, 0xF7}};
+  const struct { uint8_t wiper, tcon; } after[] = {{0x7F, 0xFF}, {0x80, 0xFF}, {0x80, 0xFF}, {0x22, 0xFF}, {0x22, 0xFF}, {0x22, 0xF7}};
+  for (size_t bytes = 0; bytes <= 5; ++bytes) {
+    Bench b;
+    b.begin();
+    b.wire.failLater(0, bytes, TIMED_OUT);
+    EQUAL_CODE(Err::I2C_TIMEOUT, b.dev.sendCommands(group, 3));
+    TEST_ASSERT_EQUAL_UINT32(1, b.wire.frames.size());
+    TEST_ASSERT_EQUAL_HEX8(after[bytes].wiper, b.chip().wiper);
+    TEST_ASSERT_EQUAL_HEX8(after[bytes].tcon, b.chip().tcon);
+    TEST_ASSERT_FALSE(b.trusts(0x00) || b.trusts(0x04));
+    b.wire.failLater(0, 0, TIMED_OUT);
+    EQUAL_CODE(Err::I2C_TIMEOUT, b.dev.recover());
+    TEST_ASSERT_FALSE(b.trusts(0x00) || b.trusts(0x04));
+    GOOD(b.dev.recover());
+    TEST_ASSERT_EQUAL_HEX8(b.chip().wiper, b.dev.getSettings().cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(b.chip().tcon, b.dev.getSettings().cachedTcon);
+  }
+  Bench b;  // a group for one register leaves the other one alone
+  b.begin();
+  b.wire.failLater(0, 0, TIMED_OUT);
+  EQUAL_CODE(Err::I2C_TIMEOUT, b.dev.sendCommands(group, 2));
+  TEST_ASSERT_TRUE(!b.trusts(0x00) && b.trusts(0x04));
+}
+
+void test_continuous_read() {
+  Bench b(false);
+  b.begin();
+  uint8_t values[33];
+  for (const uint8_t reg : {uint8_t{0x00}, uint8_t{0x04}}) {
+    for (const size_t count : {size_t{1}, size_t{3}, size_t{32}}) {
+      b.wire.frames.clear();
+      std::fill(std::begin(values), std::end(values), uint8_t{0xA5});
+      GOOD(b.dev.readContinuous(reg, values, count));
+      b.expectFrame(0, 0x3C, {static_cast<uint8_t>(reg == 0x00 ? 0x0C : 0x4C)}, 2 * count);
+      TEST_ASSERT_EQUAL_UINT32(1, b.wire.frames.size());
+      for (size_t i = 0; i < count; ++i) TEST_ASSERT_EQUAL_HEX8(reg == 0x00 ? 0x3F : 0xFF, values[i]);
+      TEST_ASSERT_EQUAL_HEX8(0xA5, values[count]);
+      TEST_ASSERT_EQUAL_HEX8(reg, b.dev.getSettings().addressPointer);
+    }
+  }
+  b.wire.frames.clear();
+  std::fill(std::begin(values), std::end(values), uint8_t{0xA5});
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.readContinuous(0x01, values, 1));
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.readContinuous(0x00, values, 0));
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.readContinuous(0x00, values, 33));
+  EQUAL_CODE(Err::INVALID_PARAM, b.dev.readContinuous(0x00, nullptr, 1));
+  TEST_ASSERT_TRUE(b.wire.frames.empty());
+  b.wire.failLater(0, 1, TIMED_OUT);
+  EQUAL_CODE(Err::I2C_TIMEOUT, b.dev.readContinuous(0x00, values, 3));
+  TEST_ASSERT_FALSE(b.dev.getSettings().addressPointerKnown);
+  TEST_ASSERT_FALSE(b.dev.hardwareStateUncertain());  // a read changes nothing in the chip
+  b.chip().wiper = 0x80;  // not a code of this chip
+  EQUAL_CODE(Err::REGISTER_MISMATCH, b.dev.readContinuous(0x00, values, 3));
+  TEST_ASSERT_TRUE(b.dev.hardwareStateUncertain());
+  for (const uint8_t value : values) TEST_ASSERT_EQUAL_HEX8(0xA5, value);
+
+  // Only the second value is wrong.
+  b.config.i2cWriteRead = [](uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limit, void* user) {
+    const Status st = FakeWire::writeRead(address, tx, txSize, rx, rxSize, limit, user);
+    if (rxSize == 6) rx[2] = 0x01;
+    return st;
+  };
+  b.chip().restart();
+  b.begin();
+  EQUAL_CODE(Err::REGISTER_MISMATCH, b.dev.readContinuous(0x00, values, 3));
+  for (const uint8_t value : values) TEST_ASSERT_EQUAL_HEX8(0xA5, value);
+}
+
 // A refused call leaves outputs, counters, knowledge and the running job as they were.
 void test_refused_calls_change_nothing() {
   Bench b(false);
   const auto refuseAll = [&](Err expected, bool inJob) {
-    uint8_t value = 0xA5;
+    uint8_t value = 0xA5, values[2] = {0xA5, 0xA5};
     float fraction = -3.0f;
     bool isOn = true;
     TerminalMode mode = TerminalMode::Custom;
     TerminalStatus status;
     status.mode = TerminalMode::Custom;
     RegisterSnapshot snapshot{0xA5, 0x5A};
+    const RegisterCommand command;
     const SettingsSnapshot before = b.dev.getSettings();
     const JobSnapshot job = b.dev.getJobSnapshot();
     const size_t sent = b.wire.frames.size();
     const Status results[] = {
         b.dev.readWiper(value), b.dev.readTcon(value), b.dev.readRegister(0x04, value), b.dev.readLastAddress(value),
-        b.dev.readWiperFraction(fraction), b.dev.getTerminalEnabled(Terminal::A, isOn),
+        b.dev.readContinuous(0x00, values, 2), b.dev.readWiperFraction(fraction), b.dev.getTerminalEnabled(Terminal::A, isOn),
         b.dev.getSoftwareShutdown(isOn), b.dev.getTerminalMode(mode), b.dev.readTerminalStatus(status), b.dev.readSnapshot(snapshot),
-        b.dev.writeWiper(0x01), b.dev.writeTcon(0xF0), b.dev.writeRegister(0x00, 0x01),
+        b.dev.writeWiper(0x01), b.dev.writeTcon(0xF0), b.dev.writeRegister(0x00, 0x01), b.dev.sendCommands(&command, 1),
         b.dev.writeWiperFraction(0.5f), b.dev.incrementWiper(), b.dev.decrementWiper(), b.dev.incrementWiper(0), b.dev.setTerminalEnabled(Terminal::A, false),
         b.dev.setSoftwareShutdown(true), b.dev.setTerminalMode(TerminalMode::Shutdown), b.dev.restorePowerOnDefaults(), b.dev.resetToDefaults(),
         b.dev.generalCallWriteWiper(0x01), b.dev.generalCallWriteTcon(0xF0), b.dev.generalCallIncrementWiper(), b.dev.generalCallDecrementWiper(),
@@ -594,7 +738,7 @@ void test_refused_calls_change_nothing() {
     for (const Status& st : results) EQUAL_CODE(expected, st);
     TEST_ASSERT_EQUAL_UINT32(sent, b.wire.frames.size());
     TEST_ASSERT_TRUE(equal(before, b.dev.getSettings()));
-    TEST_ASSERT_TRUE(value == 0xA5 && fraction == -3.0f && isOn);
+    TEST_ASSERT_TRUE(value == 0xA5 && values[0] == 0xA5 && values[1] == 0xA5 && fraction == -3.0f && isOn);
     TEST_ASSERT_TRUE(mode == TerminalMode::Custom && status.mode == TerminalMode::Custom && snapshot.wiper == 0xA5 && snapshot.tcon == 0x5A);
     const JobSnapshot after = b.dev.getJobSnapshot();
     TEST_ASSERT_TRUE(after.type == job.type && after.active == inJob && equal(after.status, job.status) &&
@@ -679,11 +823,12 @@ void test_random_calls_never_give_a_false_proof() {
       const bool wasUnprovenWiper = b.dev.hardwareStateUncertain() && !b.trusts(0x00);
       const size_t sent = b.wire.frames.size();
       const uint8_t code = static_cast<uint8_t>(pick(isEightBit ? 256 : 128));
-      uint8_t value = 0;
+      uint8_t value = 0, values[4];
       RegisterSnapshot snapshot;
       Status st;
       bool readsWiper = false, readsTcon = false, writesWiper = false, writesTcon = false;
-      switch (pick(14)) {
+      const RegisterCommand group[] = {{cmd::Command::Increment, 0x00, 0}, {cmd::Command::WriteData, static_cast<uint8_t>(pick(2) * 4), code}, {cmd::Command::Decrement, 0x00, 0}};
+      switch (pick(16)) {
         case 0: st = b.dev.readWiper(value); readsWiper = true; break;
         case 1: st = b.dev.readTcon(value); readsTcon = true; break;
         case 2: st = b.dev.recover(); readsWiper = readsTcon = true; break;
@@ -692,11 +837,13 @@ void test_random_calls_never_give_a_false_proof() {
         case 5: st = b.dev.writeTcon(code); writesTcon = true; break;
         case 6: st = b.dev.incrementWiper(static_cast<uint8_t>(pick(200))); break;
         case 7: st = b.dev.decrementWiper(static_cast<uint8_t>(pick(200))); break;
-        case 8: st = b.dev.readLastAddress(value); break;
-        case 9: st = b.dev.setTerminalEnabled(Terminal::B, pick(2)); readsTcon = true; break;
-        case 10: st = b.dev.restorePowerOnDefaults(); writesWiper = writesTcon = true; break;
-        case 11: st = pick(2) ? b.dev.generalCallWriteTcon(code) : b.dev.generalCallIncrementWiper(); break;
-        case 12: st = b.dev.startRecoverJob(); while (st.ok() && b.dev.jobActive()) st = b.dev.pollJob(0, 1).inProgress() ? Status::Ok() : b.dev.getJobSnapshot().status; readsWiper = readsTcon = true; break;
+        case 8: st = b.dev.sendCommands(group, 3); (group[1].reg ? writesTcon : writesWiper) = true; break;
+        case 9: st = b.dev.readContinuous(0x00, values, 2); readsWiper = true; break;
+        case 10: st = b.dev.readLastAddress(value); break;
+        case 11: st = b.dev.setTerminalEnabled(Terminal::B, pick(2)); readsTcon = true; break;
+        case 12: st = b.dev.restorePowerOnDefaults(); writesWiper = writesTcon = true; break;
+        case 13: st = pick(2) ? b.dev.generalCallWriteTcon(code) : b.dev.generalCallIncrementWiper(); break;
+        case 14: st = b.dev.startRecoverJob(); while (st.ok() && b.dev.jobActive()) st = b.dev.pollJob(0, 1).inProgress() ? Status::Ok() : b.dev.getJobSnapshot().status; readsWiper = readsTcon = true; break;
         default: st = b.dev.invalidateDeviceState(); break;
       }
       if (st.code == Err::STATE_UNKNOWN) {
@@ -746,6 +893,10 @@ void runChipModelTests() {
   RUN_TEST(test_step_prediction_and_pointer);
   RUN_TEST(test_partly_done_steps_are_unknown_and_not_repeated);
   RUN_TEST(test_restore_defaults_stops_after_a_failed_wiper_write);
+  RUN_TEST(test_commands_in_one_transfer);
+  RUN_TEST(test_commands_are_checked_before_the_transfer);
+  RUN_TEST(test_commands_cut_off_at_each_byte);
+  RUN_TEST(test_continuous_read);
   RUN_TEST(test_refused_calls_change_nothing);
   RUN_TEST(test_bind_state_ends_with_the_session);
   RUN_TEST(test_random_calls_never_give_a_false_proof);

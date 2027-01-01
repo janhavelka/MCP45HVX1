@@ -105,6 +105,7 @@ jobs, `inProgress()` means another poll is needed.
 |---|---|
 | Set or read the wiper | `writeWiper()`, `readWiper()`, `writeWiperFraction()`, `readWiperFraction()` |
 | Step toward an endpoint | `incrementWiper()`, `decrementWiper()` |
+| Several commands or readings in one transfer | `sendCommands()`, `readContinuous()` |
 | Configure terminal connections | `setTerminalMode()`, `setTerminalEnabled()`, `setSoftwareShutdown()` |
 | Inspect register state | `readTerminalStatus()`, `readTcon()`, `readRegister()`, `readLastAddress()` |
 | Monitor health | `state()`, `lastError()`, `consecutiveFailures()`, `hardwareStateUncertain()` |
@@ -145,6 +146,35 @@ read. `resetI2cState()` runs the optional bus-reset callback.
 
 See the [API contract](docs/MCP45HVX1_API_CONTRACT.md) for all status codes,
 job budgets, cache rules and limits of the nominal resistance calculations.
+
+## Chip Functions
+
+Sections of DS20005304B and the calls for them. The table at the class in
+`MCP45HVX1.h` lists all calls that write. `tools/check_driver_tables.py` compares
+both tables with the code.
+
+| Section | Chip function | Calls |
+| --- | --- | --- |
+| §4.2.1 | Power-on reset: wiper at half scale, TCON FFh, pointer 00h | `begin()` with `requirePowerOnDefaults`, `restorePowerOnDefaults()` writes the same values |
+| §4.2.2 | Brown-out reset under a running host, without a flag | `invalidateDeviceState()`, `recover()`, a read that differs from the last known value |
+| §4.3.1.1 | SHDN pin | No call: the pin belongs to the board. It overrides TCON and cannot be read over I2C. |
+| §4.3.1.2 | TCON: terminals A, W and B and the software shutdown | `writeTcon()`, `readTcon()`, `setTerminalEnabled()`, `getTerminalEnabled()`, `setTerminalMode()`, `getTerminalMode()`, `setSoftwareShutdown()`, `getSoftwareShutdown()`, `readTerminalStatus()`, `decodeTcon()` |
+| §4.3.2 | WLAT pin | No call: the pin belongs to the board. Writes are good while it holds the output. |
+| §4.4.1 | Reserved addresses 01h to 03h and 05h to 0Fh | No call: the chip does not acknowledge them, the driver refuses them. |
+| §5.1 | Resistance of a code, step and terminal current limit | `resistanceBToWOhms()`, `resistanceAToWOhms()`, `stepResistanceOhms()`, `nominalResistanceOhms()`, `maxTerminalCurrentMilliAmps()` |
+| §6.2.4 | Four addresses | `begin()` |
+| §6.2.6 | High-speed mode | No call: the controller sends the code 00001xxx before the address, so this belongs to the bus driver. |
+| §6.2.7 | General Call: write wiper, write TCON, increment, decrement | `generalCallWriteWiper()`, `generalCallWriteTcon()`, `generalCallIncrementWiper()`, `generalCallDecrementWiper()` |
+| §6.2.7 | Hardware General Call | No call: it is meant for other parts. Affected silicon takes it as a normal General Call, see the [errata](docs/DEVICE_REFERENCE.md). |
+| §7.4.1 | Single write | `writeWiper()`, `writeWiperFraction()`, `writeRegister()`, `startSetWiperJob()` |
+| §7.4.2 | Continuous writes | `sendCommands()` |
+| §7.5.1 | Read of the last address | `readLastAddress()` |
+| §7.5.1.1 | Random read | `readWiper()`, `readRegister()`, `readSnapshot()`, `startReadSnapshotJob()` |
+| §7.5.2 | Continuous reads | `readContinuous()` |
+| §7.6 | Increment, single and continuous, with other commands after it | `incrementWiper()`, `startIncrementWiperJob()`, `sendCommands()` |
+| §7.6 | Read command behind other commands in one transfer | No call: a read after the Stop gives the same value, and not every bus driver can read after a long write. |
+| §7.7 | Decrement, single and continuous, with other commands after it | `decrementWiper()`, `startDecrementWiperJob()`, `sendCommands()` |
+| §8.2 | Software reset of the interface | `resetI2cState()` with the board's `Config::busReset` |
 
 ## ESP32 diagnostic examples
 
