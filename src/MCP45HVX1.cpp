@@ -24,7 +24,7 @@ uint8_t boundedSub(uint8_t value, uint8_t delta) {
 
 bool isLocalRejection(Err code) {
   return code == Err::INVALID_CONFIG || code == Err::INVALID_PARAM ||
-         code == Err::NOT_INITIALIZED || code == Err::UNSUPPORTED;
+         code == Err::NOT_INITIALIZED || code == Err::UNSUPPORTED || code == Err::BUSY;
 }
 
 Status validateRegisterReadback(uint8_t reg, uint8_t value, Resolution resolution) {
@@ -36,6 +36,10 @@ Status validateRegisterReadback(uint8_t reg, uint8_t value, Resolution resolutio
     return Status::Error(Err::REGISTER_MISMATCH, "TCON reserved bits are not high", value);
   }
   return Status::Ok();
+}
+
+Status differentValue(uint8_t value) {
+  return Status::Error(Err::REGISTER_MISMATCH, "Register is not at its last known value", value);
 }
 
 }  // namespace
@@ -313,11 +317,18 @@ Status MCP45HVX1::probe() {
   }
 
   uint8_t value = 0;
-  Status st = _readRegisterRaw(cmd::REG_WIPER0, value);
+  const Status st = _readRegisterRaw(cmd::REG_WIPER0, value);
   if (!st.ok()) {
+    if (st.code == Err::REGISTER_MISMATCH) {
+      _markUnproven(st, true, true);
+    }
     return _presenceReadFailureStatus(st);
   }
-  return Status::Ok();
+  // Proves no register. Only a difference counts, as in _acceptReadback().
+  if (_trust.wiperKnown && value != _cachedWiper) {
+    _markUnproven(differentValue(value), true, true);
+  }
+  return st;
 }
 
 Status MCP45HVX1::recover() {
@@ -329,16 +340,14 @@ Status MCP45HVX1::recover() {
   }
 
   const DriverState start = _driverState;
-  RegisterSnapshot registers;
-  Status st = _readRegisterTracked(cmd::REG_WIPER0, registers.wiper);
+  uint8_t value = 0;
+  Status st = _readRegisterTracked(cmd::REG_WIPER0, value);
   if (!st.ok()) {
     return st;
   }
   _restoreRecoveryLatch(start);
-  st = _readRegisterTracked(cmd::REG_TCON0, registers.tcon);
-  if (st.ok()) {
-    _syncRegister(cmd::REG_WIPER0, registers.wiper);  // Read in this call, so still proven.
-  } else if (start == DriverState::OFFLINE) {
+  st = _readRegisterTracked(cmd::REG_TCON0, value);
+  if (!st.ok() && start == DriverState::OFFLINE) {
     // Preserve the synchronous OFFLINE streak after a counted TCON failure.
     _consecutiveFailures = _config.offlineThreshold;
   }
@@ -608,7 +617,6 @@ Status MCP45HVX1::readSnapshot(RegisterSnapshot& snapshot) {
   if (!st.ok()) {
     return st;
   }
-  _syncRegister(cmd::REG_WIPER0, next.wiper);  // Read in this call, so still proven.
   snapshot = next;
   return Status::Ok();
 }
@@ -661,6 +669,7 @@ Status MCP45HVX1::sendCommands(const RegisterCommand* commands, size_t count) {
   size_t len = 0;
   bool wiper = false;
   bool tcon = false;
+  bool needsOldWiper = false;
   for (size_t i = 0; i < count; ++i) {
     const RegisterCommand& c = commands[i];
     const bool isWrite = c.command == cmd::Command::WriteData;
@@ -680,22 +689,27 @@ Status MCP45HVX1::sendCommands(const RegisterCommand* commands, size_t count) {
     if (isWrite) {
       payload[len++] = isWiper ? c.value : sanitizeTcon(c.value);
     }
+    needsOldWiper |= isStep && !wiper;
     (isWiper ? wiper : tcon) = true;
   }
-
-  const Status st =
-      _updateHealth(_writeState(_config.i2cAddress, payload, len, wiper, tcon));
+  Status st = _checkStepStart(needsOldWiper ? 1 : 0);
   if (!st.ok()) {
     return st;
   }
-  for (size_t i = 0; i < count; ++i) {
-    const RegisterCommand& c = commands[i];
-    if (c.command == cmd::Command::WriteData) {
-      _syncRegister(c.reg, c.reg == cmd::REG_WIPER0 ? c.value : sanitizeTcon(c.value));
+
+  st = _updateHealth(_writeState(_config.i2cAddress, payload, len, wiper, tcon));
+  if (!st.ok()) {
+    return st;
+  }
+  // From the bytes that went out. The callback can have changed the array of the caller.
+  for (size_t i = 0; i < len; ++i) {
+    _addressPointer = static_cast<uint8_t>(payload[i] >> 4);
+    const cmd::Command command = static_cast<cmd::Command>((payload[i] >> 2) & 0x03);
+    if (command == cmd::Command::WriteData) {
+      _syncRegister(_addressPointer, payload[++i]);
     } else {
-      _predictSteps(c.command, 1);
+      _predictSteps(command, 1);
     }
-    _addressPointer = c.reg;
   }
   _trust.pointerKnown = true;
   return Status::Ok();
@@ -903,7 +917,6 @@ Status MCP45HVX1::_pollJobOneInstruction() {
       if (!st.ok()) {
         return st;
       }
-      _syncRegister(cmd::REG_WIPER0, _job.snapshot.registers.wiper);  // Read by this job.
       _job.snapshot.registersValid = true;
       _completeJob(Status::Ok());
       return Status::Ok();
@@ -1246,11 +1259,8 @@ void MCP45HVX1::_acceptReadback(uint8_t reg, uint8_t value, const Status& st) {
   const bool differs = isWiper ? _trust.wiperKnown && value != _cachedWiper
                                : _trust.tconKnown && value != _cachedTcon;
   _syncRegister(reg, value);
-  // A register that is unproven already keeps its first reason.
-  if (differs && !hardwareStateUncertain()) {
-    _markUnproven(Status::Error(Err::REGISTER_MISMATCH,
-                                "Register is not at its last known value", value),
-                  !isWiper, isWiper);
+  if (differs) {
+    _markUnproven(differentValue(value), !isWiper, isWiper);
   }
 }
 
@@ -1289,6 +1299,9 @@ bool MCP45HVX1::_isAmbiguousStateWriteFailure(const Status& st) {
 }
 
 void MCP45HVX1::_markUnproven(const Status& reason, bool wiper, bool tcon) {
+  if (!hardwareStateUncertain()) {
+    _trust.error = reason;  // The first reason stays until both registers are proven.
+  }
   if (wiper) {
     _trust.wiperKnown = false;
     _trust.wiperUnproven = true;
@@ -1297,7 +1310,6 @@ void MCP45HVX1::_markUnproven(const Status& reason, bool wiper, bool tcon) {
     _trust.tconKnown = false;
     _trust.tconUnproven = true;
   }
-  _trust.error = reason;
 }
 
 // ===========================================================================

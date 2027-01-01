@@ -24,7 +24,7 @@ not change.
 | `INVALID_CONFIG` | A `Config` field is missing or invalid |
 | `INVALID_PARAM` | Invalid argument, unsupported register address or missing job when polling |
 | `UNSUPPORTED` | The operation is disabled by configuration or has no callback |
-| `BUSY` | A poll job is active |
+| `BUSY` | A poll job is active, or a callback refused the transfer before the bus |
 | `OFFLINE` | No call returns it any more. `DriverState::OFFLINE` is a label |
 | `STATE_UNKNOWN` | A wiper step was refused without traffic because the wiper is unproven |
 | `IN_PROGRESS` | `pollJob()` has work remaining; call it again |
@@ -110,7 +110,8 @@ It retains the selected address across Stop and repeated Start (DS20005304B
 §7.5, Figures 7-4 and 7-5, note 3). The driver treats the pointer as unknown
 after an addressed read fails in transport. A local rejection before I2C
 leaves it unchanged. The `i2cWriteRead` callback must reserve `INVALID_CONFIG`,
-`INVALID_PARAM`, `NOT_INITIALIZED` and `UNSUPPORTED` for those local rejections.
+`INVALID_PARAM`, `NOT_INITIALIZED`, `UNSUPPORTED` and `BUSY` for those local
+rejections.
 If the command may have reached the device, report the transport error or
 `I2C_ERROR` when the cause is unknown.
 
@@ -147,18 +148,25 @@ reason. It happens in three ways:
   supply of the chip failed or another driver sent a General Call. The call
   sends nothing. While a job is active it returns `BUSY`.
 
+The first reason stays until both registers are proven. Only a later failed
+write replaces it.
+
 A read of a register, or a complete write to it, proves it again. `recover()`,
-`readSnapshot()` and their jobs read both registers and prove both.
+`readSnapshot()` and their jobs read both registers and prove both, with one
+exception: if the wiper agrees and TCON differs, the chip can have restarted
+between the two reads. The wiper then stays unproven until the next read.
 `resetI2cState()` proves nothing. A read that agrees with the last known value
 proves only its own register: after a restart with the wiper at half scale
 before, `readWiper()` agrees and the cached TCON is still wrong. Use
-`recover()` or `readSnapshot()` when the state matters. A restart between
-their two reads shows only at the next read.
+`recover()` or `readSnapshot()` when the state matters, and repeat it while
+`hardwareStateUncertain()` is true.
 
-While the wiper is unproven, `incrementWiper()`, `decrementWiper()` and their
-jobs return `STATE_UNKNOWN` without traffic, because the result of a step
-depends on the old code. All other calls stay open. `writeWiper()` needs no old
-code.
+While the wiper is unproven, `incrementWiper()`, `decrementWiper()`, their jobs
+and a `sendCommands()` group with a step before its first wiper write return
+`STATE_UNKNOWN` without traffic, because the result of a step depends on the
+old code. All other calls stay open. `writeWiper()` needs no old code. The
+General Call steps are not refused, because they are meant for every device on
+the bus.
 
 Validation failures before I2C access, local callback rejections and a
 definite address NACK change nothing. Both `end()` and a new `begin()` discard
@@ -174,8 +182,8 @@ acknowledge, so the group is not atomic: the output passes through every value
 in between, and a transfer that failed can have done none, some or all of it.
 The driver cannot tell how many. Every register of the group is then unproven.
 
-`sendCommands()` is not refused while the wiper is unproven. A group that
-writes the wiper proves it. Steps alone do not.
+A group that writes the wiper proves it. While the wiper is unproven, a group
+with a step before that write returns `STATE_UNKNOWN` and sends nothing.
 
 `readContinuous()` reads one register several times in one transfer
 (§7.5.2). The data sheet does not say that the chip moves to another register,
@@ -212,8 +220,9 @@ the original error and preserves enough runtime state for `readWiper()`,
 ## Probe, Reset, And Recover
 
 - `probe()` performs a raw Wiper read. It can change the address pointer but
-  leaves health counters, register caches, pending verification and driver
-  state unchanged.
+  leaves health counters and driver state unchanged. It proves no register. A
+  wiper that differs from its last known value, or an answer that is not valid,
+  makes both registers unproven.
 - `resetI2cState()` returns `UNSUPPORTED` if no reset callback is configured.
   Once the callback starts, the address pointer is unknown even on failure.
   A successful reset leaves the driver state unchanged and proves no register.
@@ -251,12 +260,13 @@ the original error and preserves enough runtime state for `readWiper()`,
 - `isInitialized()` reports whether runtime config/transport state is retained.
   A failed optional startup write may leave this true for diagnostics.
 - `isOnline()` reports READY or DEGRADED even when a write still needs
-  verification. OFFLINE refuses no call. Any good transfer sets READY.
+  verification. OFFLINE refuses no call. A good read or write of a register
+  sets READY. `probe()`, `resetI2cState()` and General Call do not.
 - `lastOkMs()`, `lastErrorMs()`, `lastError()`, `consecutiveFailures()`,
   `totalFailures()`, and `totalSuccess()` expose tracked health information.
-  Local `INVALID_CONFIG`, `INVALID_PARAM`, `NOT_INITIALIZED`, and
-  `UNSUPPORTED` results do not count as device failures, including when
-  returned by a callback.
+  Local `INVALID_CONFIG`, `INVALID_PARAM`, `NOT_INITIALIZED`, `UNSUPPORTED`
+  and `BUSY` results do not count as device failures, including when returned
+  by a callback.
 - `getDeviceInfo()` reports active address, configured resolution and RAB,
   max/default Wiper code, nominal resistance, ideal step, terminal-current
   limit.

@@ -3,8 +3,9 @@
 
 1. Every constant of CommandTable.h has a literal row in the native test.
 2. The header table of writing calls names exactly the calls that write.
-3. Every chip function of the data sheet has its README row, and each row names
-   existing calls or says why there is none.
+3. Every chip function of the data sheet has its README row. Each row names
+   existing calls or says why there is none, and the rows together name every
+   public call except the ones that belong to the driver alone.
 4. Every declared call has a definition.
 
 The check then breaks its own input in memory. Each fault must be found.
@@ -39,7 +40,8 @@ CHIP_FUNCTIONS = {
     "§4.3.1.2 TCON": "writeTcon",
     "§4.3.2 WLAT pin": None,
     "§4.4.1 Reserved addresses 01h to 03h and 05h to 0Fh": None,
-    "§5.1 Resistance of a code": "resistanceBToWOhms",
+    "§5.1 Resistance of a code and of a step": "resistanceBToWOhms",
+    "§5.3 Terminal current limit": "maxTerminalCurrentMilliAmps",
     "§6.2.4 Four addresses": "begin",
     "§6.2.6 High-speed mode": None,
     "§6.2.7 General Call": "generalCallWriteWiper",
@@ -54,6 +56,14 @@ CHIP_FUNCTIONS = {
     "§7.7 Decrement": "decrementWiper",
     "§8.2 Software reset of the interface": "resetI2cState",
 }
+
+# Calls about the driver itself: no function of the chip, so no row.
+DRIVER_CALLS = set("""
+    codeFromFraction fractionFromCode maxWiperCode defaultWiperCode sanitizeTcon getDeviceInfo
+    siliconErrataInfo getConfig getSettings isInitialized isOnline state driverState lastOkMs
+    lastErrorMs lastError consecutiveFailures totalFailures totalSuccess hardwareStateUncertain
+    hardwareStateUncertainError end probe pollJob getJobSnapshot jobActive
+""".split())
 
 texts: dict[str, str] = {}
 
@@ -122,8 +132,10 @@ def writing_calls(public: set[str], header_code: str) -> set[str]:
 
 def check_writers(public: set[str], header_code: str) -> int:
     rows = re.findall(r"^/// \| (.+?) \| .+? \| .+? \|$", read(HEADER), re.MULTILINE)
-    listed = {name for row in rows for name in NAME_RE.findall(row)}
-    compare("writing calls in the header table", writing_calls(public, header_code), listed)
+    listed = [name for row in rows for name in NAME_RE.findall(row)]
+    compare("writing calls in the header table", writing_calls(public, header_code), set(listed))
+    if len(listed) != len(set(listed)):
+        fail("a writing call has two rows")
     return len(listed)
 
 
@@ -137,14 +149,17 @@ def check_chip_functions(public: set[str]) -> int:
     compare("chip functions in the README", set(CHIP_FUNCTIONS), set(found))
     if len(found) != len(CHIP_FUNCTIONS):
         fail("a chip function has two rows")
+    used: set[str] = set()
     for key, (place, function, calls) in zip(found, rows):
         names = set(NAME_RE.findall(calls))
         if CHIP_FUNCTIONS[key] is not None and CHIP_FUNCTIONS[key] not in names:
             fail(f"{key}: {CHIP_FUNCTIONS[key]}() is missing")
         if names - public:
             fail(f"{place} {function}: unknown calls {sorted(names - public)}")
-        if not names and not calls.startswith("No call: "):
-            fail(f"{place} {function}: neither a call nor a reason")
+        if bool(names) == calls.startswith("No call: "):
+            fail(f"{place} {function}: needs either a call or a reason")
+        used |= names
+    compare("calls in the chip function table", public - DRIVER_CALLS, used)
     return len(rows)
 
 
@@ -197,10 +212,17 @@ def main() -> int:
                   "readContinuous() is missing")
         must_find("README.md", r"`decodeTcon\(\)`", "`noSuchCall()`", "['noSuchCall']")
         must_find("README.md", r"No call: the pin belongs to the board\. It", "It",
-                  "neither a call nor a reason")
+                  "needs either a call or a reason")
+        must_find("README.md", r"No call: the pin belongs to the board\. It", "No call: `probe()`. It",
+                  "needs either a call or a reason")
+        must_find("README.md", r", `getSoftwareShutdown\(\)`", "", "missing ['getSoftwareShutdown']")
+        must_find("README.md", r"(?<=Read of the last address \| )", "`state()`, ",
+                  "unknown ['state']")
         must_find(TEST, r"^ *CONSTANT\(TCON_R0HW, .*\n", "", "missing ['TCON_R0HW']")
         must_find(HEADER, r"^/// \| writeRegister\(\) .*\n", "", "missing ['writeRegister']")
         must_find(HEADER, r", startSetWiperJob\(\)", "", "missing ['startSetWiperJob']")
+        must_find(HEADER, r"^/// \| writeRegister\(\)", "/// | writeRegister(), writeTcon()",
+                  "two rows")
         must_find(HEADER, r"^/// \| begin\(\)", "/// | begin(), recover()", "unknown ['recover']")
         must_find(SOURCE, r"^Status MCP45HVX1::readContinuous\(", "Status MCP45HVX1::other(",
                   "definition: ['readContinuous']")

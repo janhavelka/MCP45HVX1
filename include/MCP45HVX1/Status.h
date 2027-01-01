@@ -17,7 +17,7 @@ enum class Err : uint8_t {
   INVALID_PARAM,             ///< Invalid parameter value
   DEVICE_NOT_FOUND,          ///< Device not responding on I2C bus
   REGISTER_MISMATCH,         ///< Register value does not match expected device behavior
-  BUSY,                      ///< A poll job is active; finish it before starting another operation
+  BUSY,                      ///< A poll job is active, or the transport was busy and sent nothing
   IN_PROGRESS,               ///< Poll-chunked operation remains active; call pollJob() again
   UNSUPPORTED,               ///< Operation is not supported by documented registers
 

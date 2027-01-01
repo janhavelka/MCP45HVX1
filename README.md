@@ -128,7 +128,8 @@ enabled by `writeInitialWiper` or `writeInitialTcon`. Both default to false.
 **Failed transfers.** A write that failed after it may have reached the chip
 sets `hardwareStateUncertain()`. The driver never repeats it. Read the register,
 write it again or call `recover()` before relying on it. Until then wiper steps
-return `STATE_UNKNOWN`. A failed addressed read can leave the selected register
+return `STATE_UNKNOWN`. A callback that refuses a transfer before the bus must
+return a local code such as `BUSY` or `UNSUPPORTED`. A failed addressed read can leave the selected register
 unknown. In that case `readLastAddress()` can return a byte, but cannot update
 either cache or verify a pending write.
 
@@ -140,9 +141,10 @@ itself. `recover()` reads both registers and writes nothing, so write your
 values again, the wiper before the terminals.
 
 **State.** Five failed transfers in a row set `OFFLINE` by default. This is a
-label: every call still sends, and the next good transfer sets `READY`.
-`recover()` and `startRecoverJob()` set `READY` only after both registers were
-read. `resetI2cState()` runs the optional bus-reset callback.
+label: every call still sends, and the next good read or write of a register
+sets `READY`. `recover()` and `startRecoverJob()` set `READY` only after both
+registers were read. `probe()`, General Call and `resetI2cState()`, which runs
+the optional bus-reset callback, leave the state as it is.
 
 See the [API contract](docs/MCP45HVX1_API_CONTRACT.md) for all status codes,
 job budgets, cache rules and limits of the nominal resistance calculations.
@@ -155,13 +157,14 @@ both tables with the code.
 
 | Section | Chip function | Calls |
 | --- | --- | --- |
-| §4.2.1 | Power-on reset: wiper at half scale, TCON FFh, pointer 00h | `begin()` with `requirePowerOnDefaults`, `restorePowerOnDefaults()` writes the same values |
-| §4.2.2 | Brown-out reset under a running host, without a flag | `invalidateDeviceState()`, `recover()`, a read that differs from the last known value |
+| §4.2.1 | Power-on reset: wiper at half scale, TCON FFh, pointer 00h | `begin()` with `requirePowerOnDefaults`, `restorePowerOnDefaults()` and `resetToDefaults()` write the same values |
+| §4.2.2 | Brown-out reset under a running host, without a flag | `invalidateDeviceState()`, `recover()`, `startRecoverJob()`, a read that differs from the last known value |
 | §4.3.1.1 | SHDN pin | No call: the pin belongs to the board. It overrides TCON and cannot be read over I2C. |
-| §4.3.1.2 | TCON: terminals A, W and B and the software shutdown | `writeTcon()`, `readTcon()`, `setTerminalEnabled()`, `getTerminalEnabled()`, `setTerminalMode()`, `getTerminalMode()`, `setSoftwareShutdown()`, `getSoftwareShutdown()`, `readTerminalStatus()`, `decodeTcon()` |
+| §4.3.1.2 | TCON: terminals A, W and B and the software shutdown | `writeTcon()`, `readTcon()`, `setTerminalEnabled()`, `startSetTerminalJob()`, `getTerminalEnabled()`, `setTerminalMode()`, `getTerminalMode()`, `setSoftwareShutdown()`, `getSoftwareShutdown()`, `readTerminalStatus()`, `decodeTcon()` |
 | §4.3.2 | WLAT pin | No call: the pin belongs to the board. Writes are good while it holds the output. |
 | §4.4.1 | Reserved addresses 01h to 03h and 05h to 0Fh | No call: the chip does not acknowledge them, the driver refuses them. |
-| §5.1 | Resistance of a code, step and terminal current limit | `resistanceBToWOhms()`, `resistanceAToWOhms()`, `stepResistanceOhms()`, `nominalResistanceOhms()`, `maxTerminalCurrentMilliAmps()` |
+| §5.1 | Resistance of a code and of a step | `resistanceBToWOhms()`, `resistanceAToWOhms()`, `stepResistanceOhms()`, `nominalResistanceOhms()` |
+| §5.3 | Terminal current limit | `maxTerminalCurrentMilliAmps()` |
 | §6.2.4 | Four addresses | `begin()` |
 | §6.2.6 | High-speed mode | No call: the controller sends the code 00001xxx before the address, so this belongs to the bus driver. |
 | §6.2.7 | General Call: write wiper, write TCON, increment, decrement | `generalCallWriteWiper()`, `generalCallWriteTcon()`, `generalCallIncrementWiper()`, `generalCallDecrementWiper()` |
@@ -169,7 +172,7 @@ both tables with the code.
 | §7.4.1 | Single write | `writeWiper()`, `writeWiperFraction()`, `writeRegister()`, `startSetWiperJob()` |
 | §7.4.2 | Continuous writes | `sendCommands()` |
 | §7.5.1 | Read of the last address | `readLastAddress()` |
-| §7.5.1.1 | Random read | `readWiper()`, `readRegister()`, `readSnapshot()`, `startReadSnapshotJob()` |
+| §7.5.1.1 | Random read | `readWiper()`, `readWiperFraction()`, `readRegister()`, `readSnapshot()`, `startReadSnapshotJob()` |
 | §7.5.2 | Continuous reads | `readContinuous()` |
 | §7.6 | Increment, single and continuous, with other commands after it | `incrementWiper()`, `startIncrementWiperJob()`, `sendCommands()` |
 | §7.6 | Read command behind other commands in one transfer | No call: a read after the Stop gives the same value, and not every bus driver can read after a long write. |

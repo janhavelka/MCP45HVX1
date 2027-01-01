@@ -54,6 +54,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - A complete write to an unproven register proves it. Before, only a read did.
 - `hardwareStateUncertainError()` can also say that a read differed or that the
   application invalidated the state.
+- `probe()` no longer ignores a wiper that differs from its last known value. It
+  still changes no counter and no driver state.
+- `BUSY` from a callback means that nothing was sent. It no longer counts as a
+  failure.
 - Documented register and current-limit assumptions, including the
   DS80000649B Issue 1 shared-bus hazard, in the
   [device reference](docs/DEVICE_REFERENCE.md).

@@ -23,6 +23,7 @@ namespace {
 
 using Driver = ::MCP45HVX1::MCP45HVX1;
 
+static_assert(static_cast<uint8_t>(Err::STATE_UNKNOWN) == 16, "New error codes are appended");
 static_assert(static_cast<uint8_t>(Err::OFFLINE) == 15,
               "Err::OFFLINE must retain its append-only numeric value");
 
@@ -590,6 +591,7 @@ void test_read_snapshot_does_not_partially_overwrite_output_on_failure() {
   TEST_ASSERT_EQUAL_HEX8(0x11, settings.cachedWiper);
   // The wiper changed without a write, so TCON may have changed too.
   TEST_ASSERT_FALSE(settings.cachedTconKnown);
+  TEST_ASSERT_EQUAL_HEX8(0xFB, settings.cachedTcon);
   TEST_ASSERT_TRUE(settings.hardwareStateUncertain);
 }
 
@@ -1547,6 +1549,8 @@ void test_rejected_addressed_frames_require_valid_reselection() {
     const SettingsSnapshot failed = dev.getSettings();
     TEST_ASSERT_FALSE(failed.addressPointerKnown);
     TEST_ASSERT_FALSE(failed.cachedWiperKnown || failed.cachedTconKnown);
+    TEST_ASSERT_EQUAL_HEX8(0x42, failed.cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(0xFF, failed.cachedTcon);
 
     bus.wiper = 0x43;
     bus.tcon = 0xFB;
@@ -1565,8 +1569,8 @@ void test_rejected_addressed_frames_require_valid_reselection() {
     TEST_ASSERT_EQUAL_HEX8(target, selected.addressPointer);
     TEST_ASSERT_EQUAL(target == cmd::REG_WIPER0, selected.cachedWiperKnown);
     TEST_ASSERT_EQUAL(target == cmd::REG_TCON0, selected.cachedTconKnown);
-    TEST_ASSERT_EQUAL_HEX8(readFakeReg(&bus, target),
-                           target == cmd::REG_WIPER0 ? selected.cachedWiper : selected.cachedTcon);
+    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_WIPER0 ? bus.wiper : 0x42, selected.cachedWiper);
+    TEST_ASSERT_EQUAL_HEX8(target == cmd::REG_TCON0 ? bus.tcon : 0xFF, selected.cachedTcon);
   }
 }
 
@@ -2364,6 +2368,7 @@ void test_hv31_wiper_readback_exceeding_resolution_is_rejected() {
 
   SettingsSnapshot snap = dev.getSettings();
   TEST_ASSERT_FALSE(snap.cachedWiperKnown || snap.cachedTconKnown);
+  TEST_ASSERT_EQUAL_HEX8(cmd::WIPER_DEFAULT_7BIT, snap.cachedWiper);
 }
 
 void test_tcon_readback_reserved_bits_must_be_high() {
@@ -2393,6 +2398,7 @@ void test_tcon_readback_reserved_bits_must_be_high() {
 
   SettingsSnapshot snap = dev.getSettings();
   TEST_ASSERT_FALSE(snap.cachedWiperKnown || snap.cachedTconKnown);
+  TEST_ASSERT_EQUAL_HEX8(cmd::TCON_DEFAULT, snap.cachedTcon);
 
   st = dev.readLastAddress(value);
   TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(Err::REGISTER_MISMATCH),
@@ -2400,6 +2406,7 @@ void test_tcon_readback_reserved_bits_must_be_high() {
   TEST_ASSERT_EQUAL_UINT32(2u, dev.totalFailures());
   snap = dev.getSettings();
   TEST_ASSERT_FALSE(snap.cachedTconKnown || snap.addressPointerKnown);
+  TEST_ASSERT_EQUAL_HEX8(cmd::TCON_DEFAULT, snap.cachedTcon);
 }
 
 void test_tracked_read_msb_mismatch_updates_health() {

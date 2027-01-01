@@ -13,8 +13,9 @@
 namespace MCP45HVX1 {
 
 /// Driver state for health monitoring. It is a label: no call is refused because
-/// of it, and the next good transfer sets READY. Only recover() and its job keep
-/// DEGRADED or OFFLINE until both registers are read.
+/// of it. The next good read or write of a register sets READY. recover() and its
+/// job need both registers for that. probe(), resetI2cState() and the General Call
+/// helpers never set READY.
 enum class DriverState : uint8_t {
   UNINIT,    ///< begin() not called or end() called
   READY,     ///< Operational, consecutiveFailures == 0
@@ -158,8 +159,8 @@ struct SettingsSnapshot {
 /// Failed writes. A write that failed after it may have reached the chip has an
 /// unknown effect. The driver marks the register and never repeats the write.
 /// Wiper steps then return STATE_UNKNOWN, because their result depends on the
-/// old code. Reads, complete writes, sendCommands(), General Call and recover()
-/// stay open.
+/// old code, and sendCommands() does so for a step before its first wiper write.
+/// Reads, complete writes, recover() and General Call stay open.
 ///
 /// Time. A direct call takes at most its number of transfers times
 /// Config::i2cTimeoutMs, plus the time by which the transport can pass its
@@ -292,7 +293,9 @@ public:
   // =========================================================================
 
   /// Check if device is present on the bus without changing health counters or
-  /// Wiper/TCON cache. The raw read may update address-pointer knowledge.
+  /// driver state. The raw read may update address-pointer knowledge. It proves
+  /// no register. A wiper that differs from its last known value, or an answer
+  /// that is not valid, sets hardwareStateUncertain() for both registers.
   /// Address NACK maps to DEVICE_NOT_FOUND; timeout, bus, data-NACK, generic I2C,
   /// and register-format errors are returned as reported.
   /// @return Status::Ok() on ACK/read success, otherwise transport or presence error.
@@ -305,7 +308,8 @@ public:
   /// DEGRADED or OFFLINE the state changes to READY only after both reads. From
   /// DEGRADED the Wiper read clears consecutiveFailures, and the state holds even
   /// if the TCON callback rejects the request locally.
-  /// A restart between the two reads shows only at the next read.
+  /// If only TCON differs from its last known value, the chip can have restarted
+  /// between the two reads: the wiper then stays unproven, call recover() again.
   /// @return Status::Ok() when both registers were read.
   Status recover();
 
@@ -612,12 +616,13 @@ public:
   /// value in between. The whole group is checked before anything is sent.
   /// After a failure none, the first ones or all of them are done. The transfer
   /// does not tell how many, so each register of the group is unproven. The
-  /// group is never repeated. Not refused while the wiper is unproven.
+  /// group is never repeated.
   /// @param commands Commands in their order. TCON values are sanitized.
   /// @param count Number of commands. A write takes two bytes, a step one, all
   /// together at most cmd::MAX_COMMAND_CHUNK.
   /// @return Status::Ok() when every command was acknowledged, or INVALID_PARAM
-  /// without traffic, with the index of the first wrong command as detail.
+  /// without traffic, with the index of the first wrong command as detail, or
+  /// STATE_UNKNOWN without traffic when a step needs an unproven wiper.
   Status sendCommands(const RegisterCommand* commands, size_t count);
 
   /// Read one register several times in one transfer (DS20005304B 7.5.2).

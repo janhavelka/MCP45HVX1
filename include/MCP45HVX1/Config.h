@@ -28,8 +28,8 @@ using I2cWriteFn = Status (*)(uint8_t addr, const uint8_t* data, size_t len,
 ///
 /// txData may be null only when txLen is zero. A zero-length TX phase is used for
 /// the MCP45HVX1 documented "last address" read format.
-/// Reserve INVALID_CONFIG, INVALID_PARAM, NOT_INITIALIZED and UNSUPPORTED for
-/// rejection before bus access. If the command may have reached the device,
+/// Reserve INVALID_CONFIG, INVALID_PARAM, NOT_INITIALIZED, UNSUPPORTED and BUSY
+/// for rejection before bus access. If the command may have reached the device,
 /// return the transport error, or I2C_ERROR if the cause is unknown.
 ///
 /// @param addr 7-bit I2C address.

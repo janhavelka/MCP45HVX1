@@ -81,8 +81,8 @@ void test_command_table_matches_the_data_sheet() {
       CONSTANT(READ_LSB_INDEX, 1U, "7.5"),
       CONSTANT(WIPER_MAX_7BIT, 0x7FU, "Table 7-4"),
       CONSTANT(WIPER_MAX_8BIT, 0xFFU, "Table 7-4"),
-      CONSTANT(WIPER_DEFAULT_7BIT, 0x3FU, "Table 4-5"),
-      CONSTANT(WIPER_DEFAULT_8BIT, 0x7FU, "Table 4-5"),
+      CONSTANT(WIPER_DEFAULT_7BIT, 0x3FU, "Table 4-6"),
+      CONSTANT(WIPER_DEFAULT_8BIT, 0x7FU, "Table 4-6"),
       CONSTANT(WIPER_ZERO, 0x00U, "Table 7-5"),
       CONSTANT(TCON_DEFAULT, 0xFFU, "Register 4-1"),
       CONSTANT(TCON_RESERVED_MASK, 0xF0U, "Register 4-1"),
@@ -238,6 +238,7 @@ void test_offline_refuses_no_call() {
   }
   // The broadcast is sent too. Its acknowledge can come from another device, so it clears nothing.
   Bench b;
+  b.config.busReset = [](void*) { return Status::Ok(); };
   b.begin();
   for (unsigned i = 0; i < 5; ++i) {
     b.wire.failLater(0, 0, TIMED_OUT);
@@ -249,6 +250,10 @@ void test_offline_refuses_no_call() {
   GOOD(b.dev.generalCallDecrementWiper());
   TEST_ASSERT_EQUAL_HEX8(0x44, b.chip().wiper);
   TEST_ASSERT_TRUE(b.dev.state() == DriverState::OFFLINE);
+  GOOD(b.dev.probe());
+  GOOD(b.dev.resetI2cState());
+  TEST_ASSERT_TRUE(b.dev.state() == DriverState::OFFLINE);
+  TEST_ASSERT_EQUAL_UINT8(5, b.dev.consecutiveFailures());
 }
 
 void test_refused_calls_and_probes_do_not_count() {
@@ -349,6 +354,7 @@ void test_write_that_was_not_sent_changes_no_knowledge() {
     b.wire.failLater(0, 0, Status::Error(code, "not sent"));
     EQUAL_CODE(code, b.dev.incrementWiper());
     const SettingsSnapshot after = b.dev.getSettings();
+    TEST_ASSERT_EQUAL(code != Err::I2C_NACK_ADDR, equal(before, after));  // only the NACK is a failed transfer
     TEST_ASSERT_FALSE(after.hardwareStateUncertain);
     TEST_ASSERT_TRUE(after.cachedWiperKnown && after.addressPointerKnown);
     TEST_ASSERT_EQUAL_HEX8(0x21, after.cachedWiper);
@@ -357,23 +363,30 @@ void test_write_that_was_not_sent_changes_no_knowledge() {
 }
 
 Driver* watched = nullptr;
-bool wasUnproven = false;
+SettingsSnapshot inFlight;
 
 // Whatever ends the call, the register counts as unproven while the write is on its way.
 void test_state_is_marked_before_the_write_goes_out() {
-  const struct { Status (*call)(Driver&); } calls[] = {
-      {[](Driver& d) { return d.writeWiper(0x11); }},       {[](Driver& d) { return d.writeTcon(0xF1); }},
-      {[](Driver& d) { return d.incrementWiper(); }},       {[](Driver& d) { const RegisterCommand c; return d.sendCommands(&c, 1); }},
-      {[](Driver& d) { return d.generalCallWriteTcon(0xF0); }},
+  const struct { bool wiper, tcon; Status (*call)(Driver&); } calls[] = {
+      {true, false, [](Driver& d) { return d.writeWiper(0x11); }},
+      {false, true, [](Driver& d) { return d.writeTcon(0xF1); }},
+      {true, false, [](Driver& d) { return d.incrementWiper(); }},
+      {true, false, [](Driver& d) { const RegisterCommand c; return d.sendCommands(&c, 1); }},
+      {true, true, [](Driver& d) { const RegisterCommand c[] = {{}, {cmd::Command::WriteData, 0x04, 0xF1}}; return d.sendCommands(c, 2); }},
+      {true, false, [](Driver& d) { return d.generalCallIncrementWiper(); }},
+      {false, true, [](Driver& d) { return d.generalCallWriteTcon(0xF0); }},
   };
   for (const auto& row : calls) {
     Bench b;
     b.begin();
     watched = &b.dev;
-    wasUnproven = false;
-    b.wire.during = [] { wasUnproven = watched->hardwareStateUncertain() && !watched->hardwareStateUncertainError().ok(); };
+    inFlight = SettingsSnapshot{};
+    b.wire.during = [] { inFlight = watched->getSettings(); };
     GOOD(row.call(b.dev));
-    TEST_ASSERT_TRUE(wasUnproven);
+    TEST_ASSERT_TRUE(inFlight.hardwareStateUncertain && !inFlight.hardwareStateUncertainError.ok());
+    TEST_ASSERT_EQUAL(row.wiper, !inFlight.cachedWiperKnown);
+    TEST_ASSERT_EQUAL(row.tcon, !inFlight.cachedTconKnown);
+    TEST_ASSERT_FALSE(inFlight.addressPointerKnown);
     TEST_ASSERT_FALSE(b.dev.hardwareStateUncertain());
   }
 }
@@ -401,6 +414,11 @@ void test_invalidate_device_state_sends_nothing_and_ends_the_trust() {
   TEST_ASSERT_TRUE(b.dev.state() == DriverState::READY);
   EQUAL_CODE(Err::STATE_UNKNOWN, b.dev.incrementWiper());
   uint8_t value = 0;
+  b.wire.highByte = 0x01;
+  EQUAL_CODE(Err::REGISTER_MISMATCH, b.dev.readWiper(value));
+  EQUAL_CODE(Err::REGISTER_MISMATCH, b.dev.probe());
+  EQUAL_CODE(Err::STATE_UNKNOWN, b.dev.hardwareStateUncertainError());  // the first reason stays
+  b.wire.highByte = 0x00;
   GOOD(b.dev.readWiper(value));
   TEST_ASSERT_TRUE(b.dev.hardwareStateUncertain());  // TCON is still open
   GOOD(b.dev.incrementWiper());
@@ -439,15 +457,20 @@ void test_one_different_read_ends_the_trust_in_both_registers() {
   }
 }
 
-// Calls that read both registers themselves end with both proven.
+// One call that reads both registers proves both. Only if the wiper agrees and TCON does not, the chip can have restarted
+// between the two reads, and the wiper stays unproven until the next one.
 void test_full_readback_after_a_restart_proves_both_registers() {
-  for (const uint8_t oldWiper : {uint8_t{0x12}, uint8_t{0x7F}}) {  // 7Fh is also the value after a restart
+  enum class Case { Before, BeforeSameWiper, Between };
+  static Bench* bench = nullptr;
+  for (const Case moment : {Case::Before, Case::BeforeSameWiper, Case::Between}) {
     for (const int way : {0, 1, 2, 3}) {
       Bench b;
+      bench = &b;
       b.begin();
-      GOOD(b.dev.writeWiper(oldWiper));
+      GOOD(b.dev.writeWiper(moment == Case::BeforeSameWiper ? 0x7F : 0x12));
       GOOD(b.dev.writeTcon(0xF2));
-      b.chip().restart();
+      if (moment == Case::Between) b.wire.during = [] { if (bench->wire.frames.size() == 2) bench->chip().restart(); };
+      else b.chip().restart();
       b.wire.frames.clear();
       RegisterSnapshot registers;
       if (way == 0) GOOD(b.dev.recover());
@@ -458,6 +481,11 @@ void test_full_readback_after_a_restart_proves_both_registers() {
       TEST_ASSERT_EQUAL_UINT32(2, b.wire.frames.size());
       b.expectFrame(0, 0x3C, {0x0C}, 2);
       b.expectFrame(1, 0x3C, {0x4C}, 2);
+      TEST_ASSERT_TRUE(b.trusts(0x04));
+      TEST_ASSERT_EQUAL(moment == Case::Before, b.trusts(0x00));
+      TEST_ASSERT_EQUAL(moment != Case::Before, b.dev.hardwareStateUncertain());
+      TEST_ASSERT_EQUAL_UINT8(static_cast<uint8_t>(DriverState::READY), static_cast<uint8_t>(b.dev.state()));
+      GOOD(b.dev.recover());
       const SettingsSnapshot s = b.dev.getSettings();
       TEST_ASSERT_TRUE(s.cachedWiperKnown && s.cachedTconKnown);
       TEST_ASSERT_EQUAL_HEX8(0x7F, s.cachedWiper);
@@ -479,6 +507,30 @@ void test_read_that_agrees_proves_only_its_own_register() {
   GOOD(b.dev.invalidateDeviceState());
   GOOD(b.dev.readWiper(value));
   TEST_ASSERT_FALSE(b.trusts(0x04));
+}
+
+// A probe counts nowhere and proves nothing, but what it sees of a restart is not lost.
+void test_probe_marks_a_difference_and_proves_nothing() {
+  for (const bool isEightBit : {false, true}) {
+    for (const bool isMalformed : {false, true}) {
+      Bench b(isEightBit);
+      b.begin();
+      GOOD(b.dev.writeWiper(0x12));
+      GOOD(b.dev.writeTcon(0xF2));
+      GOOD(b.dev.probe());  // agrees
+      TEST_ASSERT_TRUE(b.trusts(0x00) && b.trusts(0x04));
+      if (isMalformed) b.wire.highByte = 0x01;
+      else b.chip().restart();
+      const SettingsSnapshot before = b.dev.getSettings();
+      for (int i = 0; i < 2; ++i) EQUAL_CODE(isMalformed ? Err::REGISTER_MISMATCH : Err::OK, b.dev.probe());
+      const SettingsSnapshot after = b.dev.getSettings();
+      TEST_ASSERT_TRUE(after.hardwareStateUncertain);
+      EQUAL_CODE(Err::REGISTER_MISMATCH, after.hardwareStateUncertainError);
+      TEST_ASSERT_FALSE(after.cachedWiperKnown || after.cachedTconKnown);
+      TEST_ASSERT_TRUE(after.state == DriverState::READY && after.totalSuccess == before.totalSuccess && after.totalFailures == 0);
+      EQUAL_CODE(Err::STATE_UNKNOWN, b.dev.incrementWiper());
+    }
+  }
 }
 
 // An answer that is not valid for the register is no value, but it does not agree with the known one either.
@@ -595,14 +647,24 @@ void test_commands_in_one_transfer() {
   TEST_ASSERT_EQUAL_HEX8(0x34, b.dev.getSettings().cachedWiper);
   TEST_ASSERT_EQUAL_HEX8(0x00, b.dev.getSettings().addressPointer);
 
-  // Not refused with an unproven wiper, and steps alone prove nothing.
+  // With an unproven wiper a step is refused, until the group itself has written the wiper.
   GOOD(b.dev.invalidateDeviceState());
-  GOOD(b.dev.sendCommands(mixed, 1));
-  TEST_ASSERT_FALSE(b.trusts(0x00) || b.trusts(0x04));
-  TEST_ASSERT_TRUE(b.dev.getSettings().addressPointerKnown);
-  TEST_ASSERT_TRUE(b.dev.hardwareStateUncertain());
-  GOOD(b.dev.sendCommands(mixed, 4));
+  const size_t sent = b.wire.frames.size();
+  EQUAL_CODE(Err::STATE_UNKNOWN, b.dev.sendCommands(mixed, 1));
+  EQUAL_CODE(Err::STATE_UNKNOWN, b.dev.sendCommands(mixed, 4));
+  TEST_ASSERT_EQUAL_UINT32(sent, b.wire.frames.size());
+  GOOD(b.dev.sendCommands(writes, 4));
   TEST_ASSERT_FALSE(b.dev.hardwareStateUncertain());
+  TEST_ASSERT_TRUE(b.dev.getSettings().addressPointerKnown);
+
+  // The callback of an application can fill its array for the next group while this one goes out.
+  static RegisterCommand reused[] = {{cmd::Command::WriteData, 0x04, 0xF2}, {cmd::Command::WriteData, 0x00, 0xFE}};
+  b.wire.during = [] { reused[1] = {cmd::Command::WriteData, 0x04, 0xFF}; };
+  GOOD(b.dev.sendCommands(reused, 2));
+  s = b.dev.getSettings();
+  TEST_ASSERT_EQUAL_HEX8(0xFE, s.cachedWiper);
+  TEST_ASSERT_EQUAL_HEX8(0xF2, s.cachedTcon);
+  TEST_ASSERT_EQUAL_HEX8(0x00, s.addressPointer);
 }
 
 void test_commands_are_checked_before_the_transfer() {
@@ -697,6 +759,24 @@ void test_continuous_read() {
   EQUAL_CODE(Err::REGISTER_MISMATCH, b.dev.readContinuous(0x00, values, 3));
   TEST_ASSERT_TRUE(b.dev.hardwareStateUncertain());
   for (const uint8_t value : values) TEST_ASSERT_EQUAL_HEX8(0xA5, value);
+
+  // Each value has its own place, and the last one is the newest.
+  b.config.i2cWriteRead = [](uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limit, void* user) {
+    const Status st = FakeWire::writeRead(address, tx, txSize, rx, rxSize, limit, user);
+    if (rxSize == 6) for (uint8_t i = 0; i < 3; ++i) rx[2 * i + 1] = (tx[0] == 0x0C ? 0x21 : 0xF1) + i;
+    return st;
+  };
+  for (const uint8_t reg : {uint8_t{0x00}, uint8_t{0x04}}) {
+    b.chip().restart();
+    b.begin();
+    GOOD(b.dev.readContinuous(reg, values, 3));
+    const uint8_t first = reg == 0x00 ? 0x21 : 0xF1;
+    for (uint8_t i = 0; i < 3; ++i) TEST_ASSERT_EQUAL_HEX8(first + i, values[i]);
+    const SettingsSnapshot s = b.dev.getSettings();
+    TEST_ASSERT_EQUAL_HEX8(first + 2, reg == 0x00 ? s.cachedWiper : s.cachedTcon);
+    TEST_ASSERT_TRUE(b.trusts(reg) && !b.trusts(reg ^ 0x04));
+  }
+  std::fill(std::begin(values), std::end(values), uint8_t{0xA5});
 
   // Only the second value is wrong.
   b.config.i2cWriteRead = [](uint8_t address, const uint8_t* tx, size_t txSize, uint8_t* rx, size_t rxSize, uint32_t limit, void* user) {
@@ -865,6 +945,7 @@ void test_random_calls_never_give_a_false_proof() {
     }
     b.wire.fault.transfer = 0;
     GOOD(b.dev.recover());
+    GOOD(b.dev.recover());  // the first one can find a sign of a restart
     const SettingsSnapshot s = b.dev.getSettings();
     TEST_ASSERT_TRUE(s.cachedWiperKnown && s.cachedTconKnown && !s.hardwareStateUncertain);
     TEST_ASSERT_TRUE(s.cachedWiper == b.chip().wiper && s.cachedTcon == b.chip().tcon && s.state == DriverState::READY);
@@ -888,6 +969,7 @@ void runChipModelTests() {
   RUN_TEST(test_one_different_read_ends_the_trust_in_both_registers);
   RUN_TEST(test_full_readback_after_a_restart_proves_both_registers);
   RUN_TEST(test_read_that_agrees_proves_only_its_own_register);
+  RUN_TEST(test_probe_marks_a_difference_and_proves_nothing);
   RUN_TEST(test_malformed_answer_ends_the_trust);
   RUN_TEST(test_last_address_read_after_a_restart_is_not_taken_as_tcon);
   RUN_TEST(test_step_prediction_and_pointer);

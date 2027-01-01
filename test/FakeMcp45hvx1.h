@@ -18,7 +18,7 @@ struct FakeChip {
 
   FakeChip(uint8_t itsAddress, uint8_t itsMax) : address(itsAddress), max(itsMax) { restart(); }
 
-  // Power-on or brown-out reset (Table 4-5, Figure 7-4 note 4).
+  // Power-on or brown-out reset (Table 4-6, Figure 7-4 note 4).
   void restart() {
     wiper = max == 0x7F ? 0x3F : 0x7F;
     tcon = 0xFF;
