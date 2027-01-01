@@ -3610,6 +3610,7 @@ void test_esp32_wire_ambiguous_nack_preserves_uncertainty() {
 }
 
 void runChipModelTests();  // test_chip_model.cpp
+void runBusTests();         // test_bus.cpp
 
 int main() {
   UNITY_BEGIN();
@@ -3722,6 +3723,7 @@ int main() {
   RUN_TEST(test_example_transport_maps_wire_errors_and_read_only_transactions);
 
   runChipModelTests();
+  runBusTests();
 
   return UNITY_END();
 }

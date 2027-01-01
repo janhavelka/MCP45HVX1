@@ -80,6 +80,9 @@ jobs:
       - name: Enforce core timing guard
         run: python tools/check_core_timing_guard.py
 
+      - name: Check the copied shared parts
+        run: python tools/testkit/check_copy.py
+
       - name: Check driver tables
         run: python tools/check_driver_tables.py
 
