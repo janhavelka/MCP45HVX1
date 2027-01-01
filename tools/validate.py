@@ -35,9 +35,11 @@ def main() -> int:
     run([python, "tools/testkit/check_copy.py"])
     run([python, "tools/check_driver_tables.py"])
     run([python, "tools/check_generated_artifacts.py"])
-    run([python, "tools/test_run_hil_mcp45hvx1_parser.py"])
     run([python, "tools/test_contract_tools.py"])
-    run([python, "tools/run_hil_mcp45hvx1.py", "--parser-self-test"])
+    plan = [python, "tools/run_mcp45hvx1_hil.py", "--bench", "docs/hil/bench.example.json", "--dry-run", "--full"]
+    run(plan)
+    run([*plan, "--soak-seconds", "604800"])
+    run([python, "tools/testkit/check_results.py"])
     run([python, "scripts/generate_version.py", "check"])
 
     if shutil.which("g++"):
@@ -46,6 +48,7 @@ def main() -> int:
             "src/MCP45HVX1.cpp", "examples/common/Mcp45hvx1Console.cpp",
             "examples/common/testkit/testkit_console.cpp",
         ])
+        run([python, "tools/test_mcp45hvx1_plan.py"])
     else:
         print("SKIP: g++ not found")
 

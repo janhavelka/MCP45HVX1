@@ -110,11 +110,13 @@ guard. On Windows it selects the PlatformIO installation through
   proves register contents, never physical output, when WLAT, SHDN, or external
   circuitry overrides the terminals.
 - Wiper, TCON, and General Call operations drive a real high-voltage analog
-  output. Default CLI, HIL, and self-test behavior must be read-only or
-  state-restoring; output-changing paths are explicit opt-in and must restore
-  the baseline or mark uncertainty.
+  output. The start of the examples and the runner without options must be
+  read-only; output-changing paths are explicit opt-in and must restore the old
+  values or say that they could not.
+- A test never connects A, W or B before the chip has shown that the wiper is at
+  its old place, and sends no further value after its first failed step.
 - Software cannot enforce analog rail voltage, terminal current, or thermal
-  limits. Documentation and HIL must require external measurement.
+  limits. Documentation must require external measurement.
 - Do not claim hardware validation, analog accuracy, General Call safety, or
   production readiness without logged evidence.
 

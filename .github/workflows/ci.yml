@@ -92,14 +92,17 @@ jobs:
       - name: Check generated artifacts
         run: python tools/check_generated_artifacts.py
 
-      - name: Test HIL evidence parser
-        run: python tools/test_run_hil_mcp45hvx1_parser.py
-
       - name: Test tooling regression guards
         run: python tools/test_contract_tools.py
 
-      - name: Run HIL runner parser self-test
-        run: python tools/run_hil_mcp45hvx1.py --parser-self-test
+      - name: Check the hardware test plan and its stored results
+        run: |
+          python tools/run_mcp45hvx1_hil.py --bench docs/hil/bench.example.json --dry-run --full
+          python tools/run_mcp45hvx1_hil.py --bench docs/hil/bench.example.json --dry-run --full --soak-seconds 604800
+          python tools/testkit/check_results.py
+
+      - name: Run the hardware test plan against the model of the chip
+        run: python tools/test_mcp45hvx1_plan.py
 
       - name: Run native tests
         run: pio test -e native -e native_console

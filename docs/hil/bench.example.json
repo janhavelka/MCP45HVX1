@@ -1,0 +1,11 @@
+{
+ "format": "hil-bench", "format_version": 1,
+ "board": "a1b2c3", "label": "bench-01", "target": "esp32s3",
+ "baud": 115200, "dtr": false,
+ "part": "MCP45HV51-103E/ST in TSSOP-14, marking 45H51103", "part_proof": "person",
+ "probe": {"addr": "0x3c", "variant": "hv51"},
+ "supply_mv": 3300, "wiring": "SDA 8, SCL 9, pull-ups 4k7, A0 A1 and WLAT to GND, SHDN to VL, V+ 12 V, V- to GND", "other_devices": [],
+ "allowed_classes": ["setting", "load", "bus"],
+ "off": ["off"], "load": {"text": "A to 5 V and B to GND, each with 1k, W to a meter", "max_on_s": 60},
+ "operator": "initials"
+}

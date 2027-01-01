@@ -47,6 +47,10 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - Tests of the tools and a strict Doxygen public API check.
 - `examples/README.md`, a list of all console commands in the README, and a PC
   test of the shipped console with a model of the chip (`native_console`).
+- `docs/hil/bench.example.json`, the description of a board for the test runner, and
+  `tools/test_mcp45hvx1_plan.py`, which runs the whole test plan against the console
+  with a model of the chip: on good boards, with one fault each, and stopped in the
+  middle.
 - New console commands: `off` opens A, W and B in every state, `set` moves the
   wiper with open terminals and connects them only after the wiper was read back,
   `config` reads both registers from the chip, and `status`, `result`, `cancel`,
@@ -60,6 +64,13 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
   command does not block the input. After a write it reads both registers and says
   `verified=yes` only if they have the wanted values. The driver code `BUSY` is shown
   as `DRIVER_BUSY`, because `BUSY` means that another command runs.
+- The hardware test runner is new: `tools/run_mcp45hvx1_hil.py`, a table of cases on
+  the shared runner in `tools/testkit/`. It sends the commands of the console on both
+  frameworks, compares both registers after each change, puts them back and gives one
+  verdict with an exit code. The wiper moves only while A, W and B are open. A
+  restart, a late or missing answer, a wrong read-back or a register that is not back
+  can no longer pass. Board, address and part come from a bench file.
+  `tools/run_hil_mcp45hvx1.py` with its options and verdicts is gone.
 - These console commands do something else than before:
 
   | Command | Before | Now |
@@ -154,12 +165,7 @@ Call safety. See the [hardware validation record](docs/MCP45HVX1_HARDWARE_VALIDA
 - The example callbacks report a missing acknowledge and a short read of a
   transfer as `I2C_ERROR`, because they cannot tell the phase, and report a bus
   that did not start or stays low.
-- Contract checks handle comments and literals correctly. The hardware
-  test runner recognizes detailed help and ambiguous transport errors.
-- The HIL runner recognizes both CLI variant formats, skips writes when
-  resolution is missing or inconsistent, and reports interrupted restores
-  as uncertain. Dry runs use the live safe sequence without counting
-  planned commands as sent.
+- Contract checks handle comments and literals correctly.
 - The PlatformIO archive includes the `Doxyfile` required by the version
   generator. The generator handles quoted and unquoted manifest versions,
   preserves the trailing newline and leaves files untouched on import.

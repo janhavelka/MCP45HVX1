@@ -274,11 +274,16 @@ doxygen Doxyfile.api
 doxygen Doxyfile
 ```
 
-The validator runs contract, version, artifact and parser checks, host
-compiles, the tests of driver and console, and both Arduino builds. Check its
+The validator runs contract, version and artifact checks, a host compile, the
+hardware test plan against a model of the chip, the tests of driver and console, and
+both Arduino builds. Check its
 output for skipped tools. For individual PlatformIO steps, use
 `pio test -e native -e native_console`, `pio run -e esp32s3dev` or
 `pio run -e esp32s2dev`. On Windows use `.\scripts\pio.cmd` in place of `pio`.
+
+[The hardware test](docs/MCP45HVX1_HARDWARE_VALIDATION.md#running-the-test-plan) is
+`tools/run_mcp45hvx1_hil.py`. It needs a board and a file that describes it. Without
+`--allow` options it only reads.
 
 `native_console` runs the shipped console with a model of the chip. It compares a
 stored session, the command list above and every command in the documents. After

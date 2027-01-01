@@ -53,8 +53,8 @@ python tools/validate.py
 ```
 
 Check the contract, artifact and version guards, tooling tests, the standalone
-compile of core and console, the tests of driver and console and the Arduino
-ESP32-S3/S2 builds. Record skipped steps and resolve failures before tagging.
+compile of core and console, the hardware test plan against a model of the chip, the
+tests of driver and console and the Arduino ESP32-S3/S2 builds. Record skipped steps and resolve failures before tagging.
 
 Run both Doxygen checks separately. Warnings are fatal.
 
@@ -197,7 +197,8 @@ Before making any stronger hardware claim, separately record:
 - isolated-bus General Call evidence
 - high-voltage measurements, if a high-voltage claim is intended
 
-Safe-only HIL and software tests cannot satisfy these gates.
+Runs without `--allow-load`, the console as a program on a PC and software tests
+cannot satisfy these gates.
 
 ## Final Record
 
@@ -210,6 +211,6 @@ Record in the release notes or release issue:
 | Tag CI | Tag name, verified commit and successful tag run URL |
 | Failed runs | Each run URL, cause, fixing commit and replacement run |
 | Package name / size / SHA-256 | record from the final clean tree |
-| HIL verdict and fixture | record the run, board, and scope |
+| Hardware run and fixture | verdict, `run_id`, board, and options of the runner |
 | Remaining risk acceptance | list every gate still open |
 | Reviewer / date | record at publication |

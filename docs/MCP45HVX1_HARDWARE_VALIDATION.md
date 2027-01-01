@@ -9,41 +9,30 @@ measurements for every claimed hardware result.
 
 ## Evidence Header
 
-Complete this header for each validation run:
+Store `result.json` of each run, it has firmware commit, board, part, address,
+wiring, load, options, every step and the verdict. Complete this for what it does not
+know:
 
 | Field | Value |
 |---|---|
-| Date/time | Pending |
-| Operator | Pending |
-| Repository commit | Pending |
-| Firmware image / build ID | Pending |
-| Board name and revision | Pending |
-| DUT variant | MCP45HV31 / MCP45HV51 |
-| RAB option | 5 k / 10 k / 50 k / 100 k |
+| Date/time and operator | Pending |
 | Package marking and date code | Pending |
-| Datasheet revision | Pending |
-| Errata revision reviewed | Pending |
-| I2C bus topology | isolated / shared |
-| A1/A0 straps and selected 7-bit address | Pending |
+| RAB option | 5 k / 10 k / 50 k / 100 k |
+| Datasheet and errata revision reviewed | Pending |
+| A1/A0 straps | Pending |
 | Measured VL, V+, V− relative to DGND | Pending |
 | SHDN wiring | tied / GPIO / external circuit |
 | WLAT wiring | tied / GPIO / external circuit |
 | Instruments | DMM, scope, logic analyzer, supply, load |
 | Safe load used | Pending |
-| HIL runner command line | Pending |
-| HIL runner script | `tools/run_hil_mcp45hvx1.py` |
-| Serial port and baud | Pending |
-| HIL output directory | Pending |
-| HIL `summary.json` verdict | Pending |
-| HIL `report.md` path | Pending |
-| Operator prompts enabled | yes / no |
-| HIL groups enabled | safe-only / output-change / SHDN / WLAT / General Call |
+| `run_id` of the runner | Pending |
 | General Call isolation confirmation | Pending / not applicable |
 
 ## Recorded Safe-Only Evidence
 
-Safe-only HIL runs recorded against the v1.0.0 and v1.1.0 software packages, all
-on an ESP32-S2 fixture driving an MCP45HV51 at `0x3C`:
+Safe-only runs recorded against the v1.0.0 and v1.1.0 software packages, all with
+the runner and the console of that time on an ESP32-S2 fixture driving an MCP45HV51
+at `0x3C`:
 
 | Date | Run | Result |
 |---|---|---|
@@ -54,103 +43,121 @@ on an ESP32-S2 fixture driving an MCP45HV51 at `0x3C`:
 Physical qualification remains open. These older safe-only runs do not
 qualify the current firmware or complete the output-changing, analog,
 high-voltage, SHDN/WLAT, address strap, rail-cycle, fault-injection or
-General Call checks below.
+General Call checks below. The present console and test plan have run only
+against a model of the chip on a PC.
 
-Generated `hil_logs/` bundles are local, ignored artifacts. Attach the bundle
-for a run to the release record rather than committing it; a per-session
-transcript is provenance for one fixture, not library documentation.
+## Running The Test Plan
 
-## Running The HIL Runner
+`tools/run_mcp45hvx1_hil.py` tests one chip on a board over the console of the
+examples. It sends the commands of the console, compares the answers and both
+registers, puts the old values back and ends with one verdict. Results lie in
+`hil_logs/`, which Git ignores. The runner is not in the packages, so use a full
+checkout.
 
-`tools/run_hil_mcp45hvx1.py` drives the Arduino or ESP-IDF CLI over serial and
-writes an attachable evidence bundle. It is repository tooling and is excluded
-from package exports. Use a full checkout and install `pyserial` for live runs.
-Read the safety prerequisites below before opening the serial port.
+### What to wire
 
-```bash
-python tools/run_hil_mcp45hvx1.py --dry-run --address 0x3C
-python tools/run_hil_mcp45hvx1.py --port COM15 --baud 115200 --address 0x3C
-python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-output-change --operator-prompts
-python tools/run_hil_mcp45hvx1.py --port COM15 --address 0x3C --include-general-call --confirm-isolated-bus --operator-prompts
+One MCP45HVX1 at SDA GPIO 8 and SCL GPIO 9 with pull-ups, VL from the 3.3 V of the
+ESP32, V+ and V− as in the [specified range](DEVICE_REFERENCE.md#electrical-limits),
+SHDN at VL and WLAT at DGND. Nobody has to do anything during the run.
+
+With `--allow-load` the wiper goes over its whole range and each terminal is
+connected and opened. The wiper only moves while A, W and B are open, and they are
+connected only with the wiper at the place that it had before the run. In
+`mode shutdown` W is connected to B, whatever TCON had before. So use a load that
+takes every combination of connected terminals at this place, and limit the current
+of each terminal from outside, for example with 1 kOhm at A and B. **Never run it
+with a circuit that must not see an open terminal.** Without `--allow-load` nothing
+changes the output.
+
+### The bench file
+
+Copy `docs/hil/bench.example.json` from the repository to a place outside of it, one
+file for each chip, and change:
+
+| Field | What to write |
+|---|---|
+| `board` | The six digits that `version` shows as `board` |
+| `label` | Your name for the board, as it is written on it |
+| `target` | `esp32s3` or `esp32s2` |
+| `dtr` | `true` for the ESP32-S2 with Arduino (USB CDC with TinyUSB), else `false` |
+| `part` | Type, package and marking of the chip as you read them. `part_proof` stays `person` |
+| `probe` | The address that A1 and A0 select, and `hv31` or `hv51`. For another chip than an MCP45HV51 at 0x3C build the firmware with `MCP45HVX1_I2C_ADDRESS` and `MCP45HVX1_BITS`, see `examples/README.md` |
+| `supply_mv`, `wiring` | VL as you measured it, and what you connected, with V+ and V− |
+| `other_devices` | Every other device on the bus as `{"addr": "0x3d", "name": "second MCP45HVX1", "general_call_ok": true}` |
+| `allowed_classes` | `setting`, `load` for the output, `bus` for General Call and bus recovery |
+| `off` | `off` opens A, W and B |
+| `load` | What is connected to the terminals, and for how many seconds the chip may drive it |
+| `operator` | Your initials |
+
+`general_call_ok` says that this device may take every General Call of the run. Another
+MCP45HVX1 then gets another wiper place and other terminals, and nobody puts them
+back. The runner refuses the class `bus` if the word is missing at one device. Leave
+`bus` out on a shared bus and with silicon that the errata may affect, see the
+Errata Review Gate below.
+
+### Run a target
+
+Flash the console from a clean checkout, press reset, close every terminal and run
+from this same checkout (`python -m pip install pyserial` is needed for a port):
+
+```text
+python tools/run_mcp45hvx1_hil.py --bench <BENCH_FILE> --dry-run --full
+python tools/run_mcp45hvx1_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino
+python tools/run_mcp45hvx1_hil.py --bench <BENCH_FILE> --port <PORT> --framework arduino --full
 ```
 
-`--dry-run` lists the safe sequence without opening the port. A zero exit code and
-`UNKNOWN` verdict provide no hardware evidence. The default live sequence
-scans the bus and exercises the safe checks below without requesting output
-changes. Additional groups require explicit flags and `--operator-prompts`.
+The first line opens nothing and lists every command. The second one only reads. The
+third one takes all classes that the bench file allows. `--framework esp-idf` is for
+the ESP-IDF example, `--help` lists all options.
 
-- `--include-output-change` captures Wiper/TCON, tests endpoint codes and
-  requests measurements. Add `--include-wiper-ramp` or `--include-tcon-toggle`
-  to this group for additional points or terminal modes.
-- `--include-shdn` and `--include-wlat` prompt for manual pin changes,
-  observations and register readbacks. They do not drive the pins.
-- `--include-general-call` exercises one broadcast increment and requires
-  `--confirm-isolated-bus`. See the General Call gate below.
+| Verdict | Exit code | Meaning |
+|---|---|---|
+| PASS | 0 | Everything that the options allow ran and was good, and both registers are as before |
+| FAIL | 1 | Board, chip or library did something wrong, for example a restart or a late answer |
+| BLOCKED | 2 | Nothing was tested, for example wrong firmware or a wrong bench file |
+| INCONCLUSIVE | 3 | Nobody can tell, for example after Ctrl+C or a lost port |
 
-After output or broadcast tests the runner attempts to restore Wiper then
-TCON at the selected address and compares both readbacks to baseline.
-A failed comparison, failed readback or interrupted output sequence leaves
-restoration unverified. An interruption or serial exception can bypass
-restoration entirely. If either confirming readback is missing,
-treat the output as uncertain regardless of the summary, isolate the load
-and verify the device manually.
+`result.json` in `hil_logs/<run_id>/` has every step, and in `not_tested` what this
+run says nothing about. If a run was killed, `--restore-from <FOLDER>` puts the
+registers back. Store the result of the newest full run for each target and framework
+as `docs/hil/<run_id>.json`. A PASS does not close the gates below that need an
+instrument or a hand.
 
-Each run writes `hil_logs/mcp45hvx1_<timestamp>/` containing `raw_serial.txt`,
-`commands.txt`, `summary.json`, `report.md`, and `operator_notes.md`. That
-directory is git-ignored staging: archive a required bundle with the release
-record before clearing it. `--report-file <path>` additionally writes a report
-copy to a chosen location.
+The last long case repeats cycles that write other values than those after power on and
+compare them again, so it finds a restart of the chip alone. `--soak-cycles <N>` or
+`--soak-seconds <S>` makes it longer, up to 7 days. The number of cycles is fixed before
+the start from the slowest allowed cycle, 60 s, so a fast board ends much earlier.
 
-Hardware validation is not claimed unless the runner was actually executed and
-the resulting bundle is attached to a release or validation record.
+### On this PC
+
+`python tools/test_mcp45hvx1_plan.py` runs the same plan against the console with a
+model of the chip: on good boards, with one fault each that must not pass, with the
+other part in the socket, and stopped in the middle. CI runs it too. This is no
+hardware evidence.
 
 ## Safety Prerequisites
 
 - Review the errata before even a bus scan. Use a dedicated bus for affected
   or unidentified parts. Another client's traffic can be accepted as commands.
-- Match the firmware's startup variant to the physical part and confirm the
-  reported variant after any reset, including a reset on serial port open.
-  Both examples default to MCP45HV51. `--address` selects only the address.
-  The runner skips writes if it cannot establish a consistent configured
-  resolution. Neither the driver nor the runner detects the silicon variant.
+- Match the firmware to the physical part. Both examples default to an MCP45HV51 at
+  `0x3C`. Neither the driver nor the runner can read which part it is. With the wrong
+  one the runner fails, but the wiper has moved by then.
 - Validate at the low end of the [specified operating range](DEVICE_REFERENCE.md#electrical-limits)
   before any high-voltage rail or final-load test.
 - Use a current-limited supply and a safe load for output-changing tests.
 - Verify P0A/P0W/P0B voltage and current limits externally; the driver cannot
   enforce analog rail or terminal-current safety.
-- Capture the starting Wiper/TCON state before any output-changing test.
-- Restore baseline after output-changing tests or record hardware uncertainty
-  and the reason restoration could not be proven.
+- After a manual test put the old values back with `set <wiper> <tcon> confirm`, or
+  use `off`. If the result of a run says `not_equal` or `open` for the restore, treat
+  the output as uncertain, isolate the load and check the chip by hand.
 - Confirm VL, V+, V-, reset, SHDN, and WLAT are stable before calling
   `begin()`.
 - Account for `TBORD` = 10 us typical / 20 us maximum after reset exit with
   `VL > VBOR`. The core does not provide rail sequencing or startup delays.
 
-## Safe Read-Only Checks
-
-These checks must not intentionally change analog output. The table is a
-reusable per-fixture checklist; completed run summaries are indexed above.
-
-| Check | Expected evidence | Result |
-|---|---|---|
-| HIL safe runner | `python tools/run_hil_mcp45hvx1.py --port <port> --baud 115200 --address <addr>` | Pending |
-| `version`, `color off`, `help` | Firmware/library version and color-disabled transcript | Pending |
-| `scan`, `addr`, optional address selection | Bus scan and active address recorded | Pending |
-| `probe` | Presence status from raw Wiper read. Selection can change without updating register caches or health. | Pending |
-| `help wiper`, `? health`, `help gc` | Detailed help shows aliases, safety class, syntax, examples | Pending |
-| `cfg`, `settings`, `state`, `drv`, `health` | Address, variant, cache-known flags, uncertainty, and last status visible | Pending |
-| `info`, `errata` | Device info and DS80000649B errata summary recorded | Pending |
-| `readwiper`, `readtcon`, `read`, `dump` | Volatile Wiper/TCON and aggregate readback captured | Pending |
-| `reg 0x00`, `reg 0x04`, `last` | Raw register and last-address reads captured | Pending |
-| `selftest safe` | Read-only or state-restoring behavior documented by log | Pending |
-| `stress 100` | Read-only stress summary with no output-changing frames | Pending |
-| `recover` | Tracked Wiper/TCON re-read returns the driver to READY | Pending |
-| `invalid_command`, `reg 0x01`, `addr 0x60` | Invalid input visibly rejected | Pending |
-| Final `state`, final `drv` | Final online/uncertainty/dirty state recorded | Pending |
-
 ## Address Strap Matrix
 
-Record each populated A1:A0 combination:
+Record each populated A1:A0 combination. `scan` shows the address:
 
 | A1 | A0 | Expected 7-bit address | Observed 7-bit address | Pass/fail |
 |---:|---:|---:|---|---|
@@ -174,46 +181,45 @@ driver rejects addresses outside `0x3C..0x3F`.
 | Reset exit timing | Measurement or design note shows `TBORD` margin before `begin()` | Pending |
 | SHDN/WLAT stable during startup | Pin states logged before first device transaction | Pending |
 
+Restart of the chip alone, by hand: `set 42 0xF8 confirm`, switch VL off and on again,
+then `wiper`. It must show the power-on wiper, `status` after it `unproven: yes`, and
+`config` both power-on values.
+
 ## I2C Fault And Recoverability Checks
 
 Inject faults using safe loads and record raw logs:
 
 | Fault | Expected behavior | Result |
 |---|---|---|
-| Address NACK during `begin()`/`probe()`, bundled CLIs | `I2C_ERROR`; preserve ESP-IDF native response or Wire returned byte count | Pending |
+| Address NACK during `begin()`/`probe()`, example callbacks | `I2C_ERROR` with the raw code of the framework in `detail` | Pending |
 | Address NACK during `begin()`/`probe()`, transport that proves the address phase failed | `DEVICE_NOT_FOUND`, transport detail preserved | Pending |
 | Data NACK after write attempt | Original status preserved; affected cache unknown if mutation possible | Pending |
 | Timeout after write attempt | Original status preserved; hardware uncertainty set | Pending |
 | Bus error after write attempt | Original status preserved; hardware uncertainty set | Pending |
-| Device unplug/replug | OFFLINE/DEGRADED behavior and `recover()` path logged | Pending |
+| Device unplug/replug | OFFLINE/DEGRADED label, and a later good read or `recover()` sets READY | Pending |
 | Bus reset callback OK | Does not claim READY until a tracked read or `recover()` succeeds | Pending |
+| A write that is cut off, then `busrecover` | Nine ones after a Start do not complete the write: both registers keep their values | Pending |
 
-Record the injected electrical fault separately from its software status.
-ESP-IDF 6.0.1 can report NACKs and internal transaction timeouts with the same
-`ESP_ERR_INVALID_RESPONSE`; Wire reads expose only a byte count. Neither
-bundled adapter produces `I2C_NACK_ADDR`. A data NACK or timeout may therefore
-appear as `I2C_ERROR`; require the original adapter status/detail and the
-uncertainty behavior above, not a phase-specific code the framework cannot
-provide. An explicit framework timeout remains `I2C_TIMEOUT`. See the
-[transport contract](MCP45HVX1_API_CONTRACT.md).
+Record the injected electrical fault separately from its software status. A transfer
+of the example callbacks never gives `I2C_NACK_ADDR`, because the frameworks do not
+tell the phase, see the [error mapping](IDF_PORT.md#error-mapping).
 
 ## Output-Changing Checks
 
 Run only on a safe load, then repeat on the final circuit only after low-voltage
-evidence is accepted:
+evidence is accepted. The runner compares the registers, the measurements need a
+person:
 
-| Command/API | Evidence required | Result |
+| Case of the runner or command | Evidence required besides PASS | Result |
 |---|---|---|
-| `--include-output-change --operator-prompts` | Safe-load confirmation, baseline Wiper/TCON, command log, readback, measurements, restore | Pending |
-| `--include-wiper-ramp` | Bounded ramp values, measurements for each point, restore | Pending |
-| Wiper write / percent / fraction | Baseline, command log, readback, analog measurement, restore | Pending |
-| INC/DEC | Baseline, step count, readback, analog measurement, restore | Pending |
-| `--include-tcon-toggle` | TCON terminal mode toggle, readback, terminal measurement, restore | Pending |
-| TCON write / terminal mode | Baseline, command log, readback, terminal measurement, restore | Pending |
-| TCON software shutdown | Distinguish TCON software shutdown from hardware SHDN pin | Pending |
-| Raw Wiper/TCON write | Explicit operator gate, readback, analog measurement, restore | Pending |
-| Optional startup writes | `begin()` evidence showing readback first, write only when enabled, recoverable failure path | Pending |
-| Restore failure | Runner verdict is `FAIL_RESTORE_UNCERTAIN`; CLI/API uncertainty and original error recorded | Pending |
+| `off`: A, W and B open | No current at any terminal | Pending |
+| `wiper`, `frac` | Measurement at several codes with `set <wiper> <tcon> confirm` | Pending |
+| `steps` | Measured step at two places | Pending |
+| `terminals` with `tcon`, `term`, `mode` | Each terminal measured open and connected | Pending |
+| `shutdown on`, `mode shutdown` | A open, W at B. Distinguish it from the SHDN pin | Pending |
+| `registers`, `selftest` | None | Pending |
+| `defaults confirm`, by hand | Wiper in the middle, all terminals connected | Pending |
+| Optional startup writes of `Config` | `begin()` evidence showing readback first, write only when enabled, recoverable failure path | Pending |
 
 ## Analog Measurement Checks
 
@@ -230,37 +236,32 @@ resistance, leakage, INL/DNL, temperature behavior, or board-level loading.
 
 ## SHDN And WLAT Checks
 
-These checks require explicit runner flags and operator prompts. Register
-readback must be recorded separately from physical output observations.
+The runner does not drive these pins. Change them by hand, read the registers with
+`read` and record the physical output separately.
 
 | Check | Expected evidence | Result |
 |---|---|---|
-| `--include-shdn --operator-prompts` | SHDN wiring, asserted/released observations, readback logs | Pending |
-| `--include-wlat --operator-prompts` | WLAT wiring, hold/release observations, readback logs | Pending |
 | SHDN asserted low | Registers read back but physical terminals remain hardware-shutdown overridden | Pending |
 | SHDN released high | Physical output follows register/TCON state when external circuitry permits | Pending |
-| WLAT high | A separately authorized Wiper change updates the register while the physical wiper is held | Pending |
-| WLAT low | Physical output tracks the new Wiper code. Restore and verify baseline. | Pending |
+| WLAT high | `wiper <code> confirm` updates the register while the physical wiper is held | Pending |
+| WLAT low | Physical output tracks the new Wiper code. Put the old one back. | Pending |
 | External override | Readback-vs-physical-output caveat documented for board design | Pending |
 
 ## General Call Gate
 
-Use an isolated bus with a single DUT and a safe load for HIL. A broadcast
-can affect every responder, but the runner restores only the selected DUT.
-Invoke it with `--include-general-call --confirm-isolated-bus --operator-prompts`
-and confirm `ISOLATED_SAFE` only after verifying the fixture. Record the
-DS80000649B warning and isolation decision with the run.
+Use an isolated bus with a single DUT and a safe load. A broadcast can affect every
+responder, but the runner restores only the chip of the bench file. Record the
+DS80000649B warning and the isolation decision with the run.
 
-The runner sends `gc arm` followed by `gc inc`. The other rows require
-separate manual tests. Arm each broadcast individually, measure the output
-and restore and verify the baseline after each test.
+The case `general_call` sends all four commands and reads the registers after each.
+Each needs `confirm` when it is typed.
 
 | Command | ACK/NACK | Readback verified | Analog measured | Isolation/risk decision |
 |---|---|---|---|---|
-| `gc wiper <code>` | Pending | Pending | Pending | Pending |
-| `gc tcon <value>` | Pending | Pending | Pending | Pending |
-| `gc inc` | Pending | Pending | Pending | Pending |
-| `gc dec` | Pending | Pending | Pending | Pending |
+| `gc wiper <code> confirm` | Pending | Pending | Pending | Pending |
+| `gc tcon <value> confirm` | Pending | Pending | Pending | Pending |
+| `gc inc confirm` | Pending | Pending | Pending | Pending |
+| `gc dec confirm` | Pending | Pending | Pending | Pending |
 
 Shared-bus deployments must not claim General Call safety without logged
 evidence and signoff.
@@ -276,34 +277,21 @@ evidence and signoff.
 
 ## Evidence Template
 
-Use one entry per check:
+Use one entry per check that needs an instrument or a hand:
 
 ```text
 Check:
-Date/time:
-Operator:
+Date/time and operator:
 Commit:
 Fixture and instruments:
 Rails and load:
 Command/API:
-Raw serial/log output:
-HIL output directory:
-summary.json verdict:
-report.md path:
-commands.txt path:
-operator_notes.md path:
+run_id and verdict of the runner:
 Logic analyzer capture:
 Measurements:
-Restore action:
 Final readback:
-Uncertainty state:
 Verdict:
 Evidence links:
 Reviewer/signoff:
 Notes/risk acceptance:
 ```
-
-Runner verdicts are `PASS_SAFE_ONLY`, `PASS_WITH_OUTPUT_CHANGE`, `FAIL`,
-`FAIL_RESTORE_UNCERTAIN`, `OPERATOR_REVIEW_REQUIRED`, `SKIPPED_UNSAFE` and
-`UNKNOWN`. Review the individual checks, measurements and missing evidence
-before accepting any result.
